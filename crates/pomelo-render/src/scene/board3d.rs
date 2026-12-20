@@ -231,6 +231,45 @@ pub struct PreparedBoard3d {
     pub preview: PreviewStackup,
 }
 
+struct SharedHoles {
+    holes: Vec<holes::Hole>,
+    index: spatial::SpatialIndex3d,
+}
+
+impl SharedHoles {
+    fn build(
+        board: &BoardScene,
+        limits: SolidLimits,
+        cancel: &CancellationToken,
+    ) -> Result<Self, SolidPrepareError> {
+        let fail = SolidPrepareError::Scene;
+        let count = holes::count(board);
+        let index_bytes = spatial::SpatialIndex3d::estimate_bytes(count);
+        let hole_limits = SolidLimits {
+            max_allocation_bytes: limits.max_allocation_bytes.saturating_sub(index_bytes),
+            ..limits
+        };
+        let holes = holes::build(board, hole_limits, cancel).map_err(fail)?;
+        let index =
+            spatial::SpatialIndex3d::build(holes.len(), |id| holes::bounds(&holes[id]), cancel)?;
+        Ok(Self { holes, index })
+    }
+
+    fn allocation_bytes(&self) -> usize {
+        self.holes.capacity() * size_of::<holes::Hole>() + self.index.allocation_bytes()
+    }
+}
+
+#[derive(Default)]
+struct LayerBucket {
+    segments: Vec<usize>,
+    zones: Vec<usize>,
+    pin_pads: Vec<(usize, usize)>,
+    via_pads: Vec<(usize, usize)>,
+    via_bodies: Vec<usize>,
+    weight: usize,
+}
+
 impl PreparedBoard3d {
     pub fn preview(
         board: &BoardScene,
@@ -244,9 +283,23 @@ impl PreparedBoard3d {
     fn preview_partition(
         board: &BoardScene,
         preview: PreviewStackup,
+        limits: SolidLimits,
+        cancel: &CancellationToken,
+        only: Option<LayerId>,
+    ) -> Result<Self, SolidPrepareError> {
+        Self::preview_partition_inner(board, preview, limits, cancel, only, None, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn preview_partition_inner(
+        board: &BoardScene,
+        preview: PreviewStackup,
         mut limits: SolidLimits,
         cancel: &CancellationToken,
         only: Option<LayerId>,
+        shared_holes: Option<&SharedHoles>,
+        bucket: Option<&LayerBucket>,
+        build_spatial_index: bool,
     ) -> Result<Self, SolidPrepareError> {
         let fail = SolidPrepareError::Scene;
         if ![
@@ -283,18 +336,18 @@ impl PreparedBoard3d {
                 (id, [top - preview.copper_mm, top])
             })
             .collect();
-        let count = holes::count(board);
-        let index_bytes = spatial::SpatialIndex3d::estimate_bytes(count);
-        let hole_limits = SolidLimits {
-            max_allocation_bytes: limits.max_allocation_bytes.saturating_sub(index_bytes),
-            ..limits
+        let owned_holes;
+        let holes_ref = if let Some(shared) = shared_holes {
+            shared
+        } else {
+            owned_holes = SharedHoles::build(board, limits, cancel)?;
+            limits.max_allocation_bytes = limits
+                .max_allocation_bytes
+                .saturating_sub(owned_holes.allocation_bytes());
+            &owned_holes
         };
-        let holes = holes::build(board, hole_limits, cancel).map_err(fail)?;
-        let hole_index =
-            spatial::SpatialIndex3d::build(holes.len(), |id| holes::bounds(&holes[id]), cancel)?;
-        limits.max_allocation_bytes = limits.max_allocation_bytes.saturating_sub(
-            holes.capacity() * size_of::<holes::Hole>() + hole_index.allocation_bytes(),
-        );
+        let holes = &holes_ref.holes;
+        let hole_index = &holes_ref.index;
         let mut builder = Builder {
             origin: board.bounds.center(),
             groups: vec![],
@@ -314,44 +367,63 @@ impl PreparedBoard3d {
             cancel,
         };
         let mut eligible_straight = Vec::new();
-        for (seg_idx, segment) in board.segments.iter().enumerate() {
-            cancel.check().map_err(|e| fail(e.into()))?;
-            if let Some(&z) = heights.get(&segment.layer)
-                && only.is_none_or(|layer| layer == segment.layer)
-            {
-                let remaining = builder.remaining()?;
-                let cuts = holes::cutouts(
-                    &holes,
-                    &hole_index,
-                    segment.layer,
-                    segment.bounds(),
+        let process_segment = |seg_idx: usize,
+                               segment: &Segment,
+                               z: [f64; 2],
+                               builder: &mut Builder<'_>,
+                               eligible: &mut Vec<usize>|
+         -> Result<(), SolidPrepareError> {
+            let remaining = builder.remaining()?;
+            let cuts = holes::cutouts(
+                holes,
+                hole_index,
+                segment.layer,
+                segment.bounds(),
+                preview.chord_mm,
+                remaining,
+                cancel,
+            )
+            .map_err(fail)?;
+            if cuts.is_empty() {
+                if trace_chain::is_chain_eligible(segment) {
+                    eligible.push(seg_idx);
+                } else {
+                    builder.add_trace(segment, z, preview.chord_mm)?;
+                }
+            } else {
+                let remaining = SolidLimits {
+                    max_allocation_bytes: remaining
+                        .max_allocation_bytes
+                        .saturating_sub(super::solid::ring_bytes(&cuts)),
+                    ..remaining
+                };
+                let prepared = PreparedSolid::prepare_trace_with_cutouts(
+                    segment,
+                    z,
                     preview.chord_mm,
+                    &cuts,
                     remaining,
                     cancel,
-                )
-                .map_err(fail)?;
-                if cuts.is_empty() {
-                    if trace_chain::is_chain_eligible(segment) {
-                        eligible_straight.push(seg_idx);
-                    } else {
-                        builder.add_trace(segment, z, preview.chord_mm)?;
-                    }
-                } else {
-                    let remaining = SolidLimits {
-                        max_allocation_bytes: remaining
-                            .max_allocation_bytes
-                            .saturating_sub(super::solid::ring_bytes(&cuts)),
-                        ..remaining
-                    };
-                    let prepared = PreparedSolid::prepare_trace_with_cutouts(
-                        segment,
-                        z,
-                        preview.chord_mm,
-                        &cuts,
-                        remaining,
-                        cancel,
-                    );
-                    builder.add_static(prepared, segment.layer)?;
+                );
+                builder.add_static(prepared, segment.layer)?;
+            }
+            Ok(())
+        };
+        if let Some(bucket) = bucket {
+            for &seg_idx in &bucket.segments {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let segment = &board.segments[seg_idx];
+                if let Some(&z) = heights.get(&segment.layer) {
+                    process_segment(seg_idx, segment, z, &mut builder, &mut eligible_straight)?;
+                }
+            }
+        } else {
+            for (seg_idx, segment) in board.segments.iter().enumerate() {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                if let Some(&z) = heights.get(&segment.layer)
+                    && only.is_none_or(|layer| layer == segment.layer)
+                {
+                    process_segment(seg_idx, segment, z, &mut builder, &mut eligible_straight)?;
                 }
             }
         }
@@ -379,51 +451,67 @@ impl PreparedBoard3d {
                 builder.add_trace(segment, z, preview.chord_mm)?;
             }
         }
-        for zone in &board.zones {
-            cancel.check().map_err(|e| fail(e.into()))?;
-            if let Some(&z) = heights.get(&zone.layer)
-                && only.is_none_or(|layer| layer == zone.layer)
-            {
-                let remaining = builder.remaining()?;
-                let bounds = zone.mesh.ring_bounds.first().copied();
-                let cuts = holes::cutouts(
-                    &holes,
-                    &hole_index,
-                    zone.layer,
-                    bounds,
-                    preview.chord_mm,
-                    remaining,
-                    cancel,
-                )
-                .map_err(fail)?;
-                let remaining = SolidLimits {
-                    max_allocation_bytes: remaining
-                        .max_allocation_bytes
-                        .saturating_sub(super::solid::ring_bytes(&cuts)),
-                    ..remaining
-                };
-                let prepared = PreparedSolid::prepare_zone_with_cutouts(
-                    zone,
-                    z,
-                    preview.chord_mm,
-                    &cuts,
-                    remaining,
-                    cancel,
-                );
-                builder.add_static(prepared, zone.layer)?;
+        let process_zone = |zone: &pomelo_core::model::Zone,
+                            z: [f64; 2],
+                            builder: &mut Builder<'_>|
+         -> Result<(), SolidPrepareError> {
+            let remaining = builder.remaining()?;
+            let bounds = zone.mesh.ring_bounds.first().copied();
+            let cuts = holes::cutouts(
+                holes,
+                hole_index,
+                zone.layer,
+                bounds,
+                preview.chord_mm,
+                remaining,
+                cancel,
+            )
+            .map_err(fail)?;
+            let remaining = SolidLimits {
+                max_allocation_bytes: remaining
+                    .max_allocation_bytes
+                    .saturating_sub(super::solid::ring_bytes(&cuts)),
+                ..remaining
+            };
+            let prepared = PreparedSolid::prepare_zone_with_cutouts(
+                zone,
+                z,
+                preview.chord_mm,
+                &cuts,
+                remaining,
+                cancel,
+            );
+            builder.add_static(prepared, zone.layer)
+        };
+        if let Some(bucket) = bucket {
+            for &zone_idx in &bucket.zones {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let zone = &board.zones[zone_idx];
+                if let Some(&z) = heights.get(&zone.layer) {
+                    process_zone(zone, z, &mut builder)?;
+                }
+            }
+        } else {
+            for zone in &board.zones {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                if let Some(&z) = heights.get(&zone.layer)
+                    && only.is_none_or(|layer| layer == zone.layer)
+                {
+                    process_zone(zone, z, &mut builder)?;
+                }
             }
         }
-        for pin in &board.pins {
-            cancel.check().map_err(|e| fail(e.into()))?;
-            let placement = PadPlacement {
-                at: pin.at,
-                angle: pin.angle,
-                mirrored: pin.mirrored,
-            };
-            for pad in &pin.pads {
-                if let Some(&z) = heights.get(&pad.layer)
-                    && only.is_none_or(|layer| layer == pad.layer)
-                {
+        if let Some(bucket) = bucket {
+            for &(pin_idx, pad_idx) in &bucket.pin_pads {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let pin = &board.pins[pin_idx];
+                let pad = &pin.pads[pad_idx];
+                if let Some(&z) = heights.get(&pad.layer) {
+                    let placement = PadPlacement {
+                        at: pin.at,
+                        angle: pin.angle,
+                        mirrored: pin.mirrored,
+                    };
                     builder.add_pad(
                         PadSolidSource {
                             object: SelectedObject::Pin(pin.id),
@@ -437,9 +525,36 @@ impl PreparedBoard3d {
                     )?;
                 }
             }
+        } else {
+            for pin in &board.pins {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let placement = PadPlacement {
+                    at: pin.at,
+                    angle: pin.angle,
+                    mirrored: pin.mirrored,
+                };
+                for pad in &pin.pads {
+                    if let Some(&z) = heights.get(&pad.layer)
+                        && only.is_none_or(|layer| layer == pad.layer)
+                    {
+                        builder.add_pad(
+                            PadSolidSource {
+                                object: SelectedObject::Pin(pin.id),
+                                net: pin.net,
+                                pad,
+                                placement,
+                                drill: pin.drill_shape.pad().map(|_| pin.drill_shape.clone()),
+                            },
+                            z,
+                            preview.chord_mm,
+                        )?;
+                    }
+                }
+            }
         }
-        for via in &board.vias {
-            cancel.check().map_err(|e| fail(e.into()))?;
+        let add_via_body = |via: &pomelo_core::model::Via,
+                            builder: &mut Builder<'_>|
+         -> Result<(), SolidPrepareError> {
             let placement = PadPlacement {
                 at: via.at,
                 angle: via.angle,
@@ -449,10 +564,68 @@ impl PreparedBoard3d {
                 .start_layer
                 .zip(via.end_layer)
                 .and_then(|(a, b)| Some((a, b, *heights.get(&a)?, *heights.get(&b)?)));
-            for pad in via.pads.iter() {
-                if let Some(&z) = heights.get(&pad.layer)
-                    && only.is_none_or(|layer| layer == pad.layer)
-                {
+            if let Some((a, b, za, zb)) = span {
+                let z = [za[0].min(zb[0]), za[1].max(zb[1])];
+                let mut key = [0_u64; 16];
+                key[..7].copy_from_slice(&[
+                    2,
+                    via.drill_shape.width.to_bits(),
+                    via.drill_shape.height.to_bits(),
+                    preview.plating_mm.to_bits(),
+                    z[0].to_bits(),
+                    z[1].to_bits(),
+                    u64::from(via.drill_shape.rectangular),
+                ]);
+                key[7] = via
+                    .drill_shape
+                    .custom
+                    .as_ref()
+                    .map_or(0, |c| std::sync::Arc::as_ptr(c) as u64);
+                key[8] = u64::from(via.drill_shape.custom.is_some() && via.mirrored);
+                let meta = Identity {
+                    object: SelectedObject::Via(via.id),
+                    layers: MemberLayers::Span(a, b),
+                    net: via.net,
+                    extension: 0.0,
+                    smooth_round: via.drill_shape.custom.is_none()
+                        && !via.drill_shape.rectangular
+                        && via.drill_shape.width == via.drill_shape.height,
+                    placement: PadPlacement {
+                        mirrored: false,
+                        ..placement
+                    },
+                };
+                builder.add_shared(key, meta, |limits| {
+                    PreparedSolid::prepare_via_body(
+                        via,
+                        ViaWallSpan {
+                            z,
+                            layers: [a, b],
+                            plating_thickness_mm: preview.plating_mm,
+                        },
+                        preview.chord_mm,
+                        limits,
+                        cancel,
+                    )
+                })
+            } else {
+                builder.warning(SolidPrepareError::Geometry {
+                    object: SelectedObject::Via(via.id),
+                    source: SolidError::Unsupported("PREVIEW_VIA_SPAN"),
+                })
+            }
+        };
+        if let Some(bucket) = bucket {
+            for &(via_idx, pad_idx) in &bucket.via_pads {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let via = &board.vias[via_idx];
+                let pad = &via.pads[pad_idx];
+                if let Some(&z) = heights.get(&pad.layer) {
+                    let placement = PadPlacement {
+                        at: via.at,
+                        angle: via.angle,
+                        mirrored: via.mirrored,
+                    };
                     builder.add_pad(
                         PadSolidSource {
                             object: SelectedObject::Via(via.id),
@@ -466,112 +639,98 @@ impl PreparedBoard3d {
                     )?;
                 }
             }
-            if via.drill_shape.plated
-                && via.drill_shape.pad().is_some()
-                && only.is_none_or(|layer| layer == span.map_or(layers[0], |s| s.0))
-            {
-                if let Some((a, b, za, zb)) = span {
-                    let z = [za[0].min(zb[0]), za[1].max(zb[1])];
-                    let mut key = [0_u64; 16];
-                    key[..7].copy_from_slice(&[
-                        2,
-                        via.drill_shape.width.to_bits(),
-                        via.drill_shape.height.to_bits(),
-                        preview.plating_mm.to_bits(),
-                        z[0].to_bits(),
-                        z[1].to_bits(),
-                        u64::from(via.drill_shape.rectangular),
-                    ]);
-                    key[7] = via
-                        .drill_shape
-                        .custom
-                        .as_ref()
-                        .map_or(0, |c| std::sync::Arc::as_ptr(c) as u64);
-                    key[8] = u64::from(via.drill_shape.custom.is_some() && via.mirrored);
-                    let meta = Identity {
-                        object: SelectedObject::Via(via.id),
-                        layers: MemberLayers::Span(a, b),
-                        net: via.net,
-                        extension: 0.0,
-                        smooth_round: via.drill_shape.custom.is_none()
-                            && !via.drill_shape.rectangular
-                            && via.drill_shape.width == via.drill_shape.height,
-                        placement: PadPlacement {
-                            mirrored: false,
-                            ..placement
-                        },
-                    };
-                    builder.add_shared(key, meta, |limits| {
-                        PreparedSolid::prepare_via_body(
-                            via,
-                            ViaWallSpan {
-                                z,
-                                layers: [a, b],
-                                plating_thickness_mm: preview.plating_mm,
+            for &via_idx in &bucket.via_bodies {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                add_via_body(&board.vias[via_idx], &mut builder)?;
+            }
+        } else {
+            for via in &board.vias {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let placement = PadPlacement {
+                    at: via.at,
+                    angle: via.angle,
+                    mirrored: via.mirrored,
+                };
+                let span = via
+                    .start_layer
+                    .zip(via.end_layer)
+                    .and_then(|(a, b)| Some((a, b, *heights.get(&a)?, *heights.get(&b)?)));
+                for pad in via.pads.iter() {
+                    if let Some(&z) = heights.get(&pad.layer)
+                        && only.is_none_or(|layer| layer == pad.layer)
+                    {
+                        builder.add_pad(
+                            PadSolidSource {
+                                object: SelectedObject::Via(via.id),
+                                net: via.net,
+                                pad,
+                                placement,
+                                drill: None,
                             },
+                            z,
                             preview.chord_mm,
-                            limits,
-                            cancel,
-                        )
-                    })?;
-                } else {
-                    builder.warning(SolidPrepareError::Geometry {
-                        object: SelectedObject::Via(via.id),
-                        source: SolidError::Unsupported("PREVIEW_VIA_SPAN"),
-                    })?;
+                        )?;
+                    }
+                }
+                if via.drill_shape.plated
+                    && via.drill_shape.pad().is_some()
+                    && only.is_none_or(|layer| layer == span.map_or(layers[0], |s| s.0))
+                {
+                    add_via_body(via, &mut builder)?;
                 }
             }
         }
-        if preview.dielectric && only.is_none_or(|layer| layer == layers[0]) {
+        if preview.dielectric
+            && only.is_none_or(|layer| layer == layers[0])
+            && let Some(ring) = outline_ring(board, preview.chord_mm)
+            && let Ok(template_mesh) = pomelo_core::copper::CopperMesh::build(
+                &[ring],
+                &[],
+                &pomelo_core::copper::MeshLimits::default(),
+                cancel,
+            )
+        {
+            let remaining = builder.remaining()?;
+            let shared_cuts = holes::cutouts(
+                holes,
+                hole_index,
+                layers[0],
+                template_mesh.ring_bounds.first().copied(),
+                preview.chord_mm,
+                remaining,
+                cancel,
+            )
+            .map_err(fail)?;
+            let mut zone = pomelo_core::model::Zone {
+                id: pomelo_core::model::ObjectId(u32::MAX),
+                layer: layers[0],
+                net: NetId(0),
+                kind: Default::default(),
+                paths: vec![],
+                mesh: template_mesh,
+            };
             for (gap, pair) in layers.windows(2).enumerate() {
                 cancel.check().map_err(|e| fail(e.into()))?;
                 let (Some(upper), Some(lower)) = (heights.get(&pair[0]), heights.get(&pair[1]))
                 else {
                     continue;
                 };
-                let Some(ring) = outline_ring(board, preview.chord_mm) else {
-                    break;
-                };
                 let remaining = builder.remaining()?;
-                let Ok(mesh) = pomelo_core::copper::CopperMesh::build(
-                    &[ring],
-                    &[],
-                    &pomelo_core::copper::MeshLimits::default(),
-                    cancel,
-                ) else {
-                    break;
-                };
-                let zone = pomelo_core::model::Zone {
-                    id: pomelo_core::model::ObjectId(u32::MAX - gap as u32),
-                    layer: pair[0],
-                    net: NetId(0),
-                    kind: Default::default(),
-                    paths: vec![],
-                    mesh,
-                };
-                let cuts = holes::cutouts(
-                    &holes,
-                    &hole_index,
-                    pair[0],
-                    zone.mesh.ring_bounds.first().copied(),
-                    preview.chord_mm,
-                    remaining,
-                    cancel,
-                )
-                .map_err(fail)?;
                 let remaining = SolidLimits {
                     max_allocation_bytes: remaining
                         .max_allocation_bytes
-                        .saturating_sub(super::solid::ring_bytes(&cuts)),
+                        .saturating_sub(super::solid::ring_bytes(&shared_cuts)),
                     ..remaining
                 };
+                zone.id = pomelo_core::model::ObjectId(u32::MAX - gap as u32);
+                zone.layer = pair[0];
                 let first = builder.sources.len();
                 builder.add_static(
                     PreparedSolid::prepare_zone_with_cutouts(
                         &zone,
                         [lower[1], upper[0]],
                         preview.chord_mm,
-                        &cuts,
+                        &shared_cuts,
                         remaining,
                         cancel,
                     ),
@@ -582,7 +741,7 @@ impl PreparedBoard3d {
                 }
             }
         }
-        builder.finish(layers, preview, only.is_some())
+        builder.finish(layers, preview, only.is_some(), build_spatial_index)
     }
 
     pub fn vertex_count(&self) -> usize {

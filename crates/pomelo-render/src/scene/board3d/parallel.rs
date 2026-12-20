@@ -72,58 +72,97 @@ impl PreparedBoard3d {
         cancel: &CancellationToken,
         workers: usize,
     ) -> Result<Self, SolidPrepareError> {
-        let mut jobs: Vec<_> = board
+        let copper_layers: Vec<LayerId> = board
             .layers
             .iter()
             .filter(|l| l.id.is_copper() && l.function != LayerFunction::Dielectric)
-            .enumerate()
-            .map(|(order, l)| (order, l.id, 1usize))
+            .map(|l| l.id)
             .collect();
-        if jobs.len() < 2 {
+        if copper_layers.len() < 2 {
             let _permit = Permit::acquire(cancel)?;
             return Self::preview_partition(board, preview, limits, cancel, None);
         }
-        // Weights only distribute the shared ceiling. They are not permission to
-        // exceed it; each partition's existing checks enforce its exclusive share.
-        for job in &mut jobs {
-            cancel.check().map_err(|e| Builder::error(e.into()))?;
-            let layer = job.1;
-            job.2 += board
-                .zones
-                .iter()
-                .filter(|z| z.layer == layer)
-                .map(|z| z.mesh.vertices.len().saturating_mul(16))
-                .sum::<usize>();
-            job.2 += board
-                .segments
-                .iter()
-                .filter(|s| s.layer == layer)
-                .count()
-                .saturating_mul(128);
-            job.2 += board
-                .pins
-                .iter()
-                .flat_map(|p| &p.pads)
-                .filter(|p| p.layer == layer)
-                .count()
-                .saturating_mul(32);
-            job.2 += board
-                .vias
-                .iter()
-                .flat_map(|v| v.pads.iter())
-                .filter(|p| p.layer == layer)
-                .count()
-                .saturating_mul(32);
-            job.2 += board
-                .vias
-                .iter()
-                .filter(|v| v.start_layer == Some(layer))
-                .count()
-                .saturating_mul(32);
+        // Build shared pin-hole spatial index ONCE and pre-bucket all board elements
+        // by layer in a single pass, instead of repeating both per worker layer.
+        let shared_holes = SharedHoles::build(board, limits, cancel)?;
+        let shared_hole_bytes = shared_holes.allocation_bytes();
+        let mut layer_index: HashMap<LayerId, usize> = HashMap::with_capacity(copper_layers.len());
+        for (idx, &layer) in copper_layers.iter().enumerate() {
+            layer_index.insert(layer, idx);
         }
+        let mut buckets: Vec<LayerBucket> = (0..copper_layers.len())
+            .map(|_| LayerBucket {
+                weight: 1,
+                ..Default::default()
+            })
+            .collect();
+        for (seg_idx, segment) in board.segments.iter().enumerate() {
+            if seg_idx.is_multiple_of(4096) {
+                cancel.check().map_err(|e| Builder::error(e.into()))?;
+            }
+            if let Some(&idx) = layer_index.get(&segment.layer) {
+                buckets[idx].segments.push(seg_idx);
+                buckets[idx].weight = buckets[idx].weight.saturating_add(128);
+            }
+        }
+        for (zone_idx, zone) in board.zones.iter().enumerate() {
+            if zone_idx.is_multiple_of(256) {
+                cancel.check().map_err(|e| Builder::error(e.into()))?;
+            }
+            if let Some(&idx) = layer_index.get(&zone.layer) {
+                buckets[idx].zones.push(zone_idx);
+                buckets[idx].weight = buckets[idx]
+                    .weight
+                    .saturating_add(zone.mesh.vertices.len().saturating_mul(16));
+            }
+        }
+        for (pin_idx, pin) in board.pins.iter().enumerate() {
+            if pin_idx.is_multiple_of(1024) {
+                cancel.check().map_err(|e| Builder::error(e.into()))?;
+            }
+            for (pad_idx, pad) in pin.pads.iter().enumerate() {
+                if let Some(&idx) = layer_index.get(&pad.layer) {
+                    buckets[idx].pin_pads.push((pin_idx, pad_idx));
+                    buckets[idx].weight = buckets[idx].weight.saturating_add(32);
+                }
+            }
+        }
+        for (via_idx, via) in board.vias.iter().enumerate() {
+            if via_idx.is_multiple_of(1024) {
+                cancel.check().map_err(|e| Builder::error(e.into()))?;
+            }
+            for (pad_idx, pad) in via.pads.iter().enumerate() {
+                if let Some(&idx) = layer_index.get(&pad.layer) {
+                    buckets[idx].via_pads.push((via_idx, pad_idx));
+                    buckets[idx].weight = buckets[idx].weight.saturating_add(32);
+                }
+            }
+            if via.drill_shape.plated && via.drill_shape.pad().is_some() {
+                let target_idx = via
+                    .start_layer
+                    .zip(via.end_layer)
+                    .and_then(|(a, b)| {
+                        layer_index
+                            .get(&a)
+                            .copied()
+                            .filter(|_| layer_index.contains_key(&b))
+                    })
+                    .unwrap_or(0);
+                buckets[target_idx].via_bodies.push(via_idx);
+                buckets[target_idx].weight = buckets[target_idx].weight.saturating_add(32);
+            }
+        }
+        let mut jobs: Vec<(usize, LayerId, usize)> = copper_layers
+            .iter()
+            .enumerate()
+            .map(|(order, &layer)| (order, layer, buckets[order].weight))
+            .collect();
         // Keep up to 128 MiB (or 1/8 on small budgets) for merge metadata and rebuilt spatial indexes.
         let merge_reserve = (limits.max_allocation_bytes / 8).min(128 * 1024 * 1024);
-        let allowance = limits.max_allocation_bytes.saturating_sub(merge_reserve);
+        let allowance = limits
+            .max_allocation_bytes
+            .saturating_sub(merge_reserve)
+            .saturating_sub(shared_hole_bytes);
         jobs.sort_by_key(|j| std::cmp::Reverse(j.2));
         let worker_count = workers.min(jobs.len());
         struct BudgetPool {
@@ -143,6 +182,8 @@ impl PreparedBoard3d {
             let mut spawn_failed = false;
             for _ in 0..worker_count {
                 let jobs = &jobs;
+                let buckets = &buckets;
+                let shared_holes = &shared_holes;
                 let pool = &pool;
                 let next = &next;
                 let failed = &failed;
@@ -170,7 +211,7 @@ impl PreparedBoard3d {
                                 grant
                             };
                             let result = Permit::acquire(cancel).and_then(|_permit| {
-                                Self::preview_partition(
+                                Self::preview_partition_inner(
                                     board,
                                     preview,
                                     SolidLimits {
@@ -179,6 +220,9 @@ impl PreparedBoard3d {
                                     },
                                     cancel,
                                     Some(layer),
+                                    Some(shared_holes),
+                                    Some(&buckets[order]),
+                                    false,
                                 )
                             });
                             let actual =
@@ -224,6 +268,8 @@ impl PreparedBoard3d {
             }
             Ok(batches)
         })?;
+        drop(shared_holes);
+        drop(buckets);
         cancel.check().map_err(|e| Builder::error(e.into()))?;
         let _merge_permit = Permit::acquire(cancel)?;
         let mut batches = batches;

@@ -210,7 +210,7 @@ impl Builder<'_> {
         drop(solid);
         // Edges of the whole source, each owned by one triangle that uses it.
         let lines = super::edges::feature_edges(&mesh.vertices, &mesh.indices, false);
-        self.add_static_mesh(id, mesh, &lines, layer)
+        self.add_static_mesh_with_bounds(id, bounds, mesh, &lines, layer)
     }
 
     /// Pack an already-welded world-space (origin-relative) static mesh with explicit
@@ -230,6 +230,17 @@ impl Builder<'_> {
         for vertex in &mut mesh.vertices {
             vertex.owner = [id, 0, 0, 0];
         }
+        self.add_static_mesh_with_bounds(id, bounds, mesh, lines, layer)
+    }
+
+    fn add_static_mesh_with_bounds(
+        &mut self,
+        id: u32,
+        bounds: Bounds3,
+        mesh: Mesh3d,
+        lines: &[u32],
+        layer: LayerId,
+    ) -> Result<(), SolidPrepareError> {
         let tile_min = self.tile(bounds.min);
         let tile_max = self.tile(bounds.max);
         let v_limit = PAGE_VERTICES.min(self.limits.max_vertices);
@@ -278,9 +289,11 @@ impl Builder<'_> {
         lines: &[u32],
         layer: LayerId,
     ) -> Result<(), SolidPrepareError> {
-        let mut owned: HashMap<u32, Vec<[u32; 2]>> = HashMap::new();
-        {
-            let mut by_edge: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut owned: Vec<(u32, [u32; 2])> = Vec::new();
+        if !lines.is_empty() {
+            let tri_count = mesh.indices.len() / 3;
+            let mut by_edge: HashMap<(u32, u32), u32> =
+                HashMap::with_capacity(tri_count.saturating_mul(2));
             for (t, triangle) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
                 for (a, b) in [
                     (triangle[0], triangle[1]),
@@ -290,11 +303,13 @@ impl Builder<'_> {
                     by_edge.entry((a.min(b), a.max(b))).or_insert(t as u32);
                 }
             }
+            owned.reserve(lines.len() / 2);
             for line in lines.as_chunks::<2>().0 {
                 if let Some(&t) = by_edge.get(&(line[0].min(line[1]), line[0].max(line[1]))) {
-                    owned.entry(t).or_default().push(*line);
+                    owned.push((t, *line));
                 }
             }
+            owned.sort_unstable_by_key(|&(t, _)| t);
         }
         let mut tiles: BTreeMap<[i64; 2], Vec<u32>> = BTreeMap::new();
         for (i, triangle) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
@@ -307,8 +322,16 @@ impl Builder<'_> {
                 .map_err(|_| Self::error(SolidError::Allocation))?;
             bin.push(i as u32);
         }
+        // Flat O(1) vertex remap table cleared incrementally via `touched`.
+        let mut remap = vec![u32::MAX; mesh.vertices.len()];
+        let mut touched: Vec<u32> = Vec::new();
+        let v_limit = PAGE_VERTICES.min(self.limits.max_vertices);
+        let i_limit = PAGE_INDICES.min(self.limits.max_indices);
         for (tile, indices) in tiles {
-            let mut remap = HashMap::new();
+            for &old in &touched {
+                remap[old as usize] = u32::MAX;
+            }
+            touched.clear();
             let mut group = if let Some(&g) = self.static_groups.get(&(layer, tile)) {
                 g
             } else {
@@ -320,24 +343,70 @@ impl Builder<'_> {
                     self.cancel.check().map_err(|e| Self::error(e.into()))?;
                 }
                 let triangle = &mesh.indices[t as usize * 3..t as usize * 3 + 3];
-                if !self.triangle_fits(group, triangle, &remap) {
+                let fits = |g: &Group, remap: &[u32]| {
+                    let mut new_verts = 0usize;
+                    let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
+                    if remap[a as usize] == u32::MAX {
+                        new_verts += 1;
+                    }
+                    if b != a && remap[b as usize] == u32::MAX {
+                        new_verts += 1;
+                    }
+                    if c != a && c != b && remap[c as usize] == u32::MAX {
+                        new_verts += 1;
+                    }
+                    g.indices.len() + 3 <= i_limit && g.vertices.len() + new_verts <= v_limit
+                };
+                if !fits(&self.groups[group], &remap) {
                     self.part(id, group, start)?;
                     group = self.static_group(layer, tile)?;
                     start = 0;
-                    remap.clear();
-                    if !self.triangle_fits(group, triangle, &remap) {
+                    for &old in &touched {
+                        remap[old as usize] = u32::MAX;
+                    }
+                    touched.clear();
+                    if !fits(&self.groups[group], &remap) {
                         return Err(Self::error(SolidError::Invalid("PAGE_TRIANGLE_LIMIT")));
                     }
                 }
-                self.triangle(&mesh, triangle, group, &mut remap, true)?;
-                if let Some(lines) = owned.get(&t) {
-                    let g = &mut self.groups[group];
-                    g.edge_lines
-                        .try_reserve(lines.len() * 2)
-                        .map_err(|_| Self::error(SolidError::Allocation))?;
-                    for [a, b] in lines {
-                        if let (Some(&a), Some(&b)) = (remap.get(a), remap.get(b)) {
-                            g.edge_lines.extend([a, b]);
+                let bounds = self.triangle_bounds(&mesh, triangle, true);
+                let g = &mut self.groups[group];
+                let before = g.allocation_bytes();
+                g.vertices
+                    .try_reserve(3)
+                    .map_err(|_| Self::error(SolidError::Allocation))?;
+                g.indices
+                    .try_reserve(3)
+                    .map_err(|_| Self::error(SolidError::Allocation))?;
+                for &old in triangle {
+                    let mut mapped = remap[old as usize];
+                    if mapped == u32::MAX {
+                        mapped = g.vertices.len() as u32;
+                        g.vertices.push(mesh.vertices[old as usize]);
+                        remap[old as usize] = mapped;
+                        touched.push(old);
+                    }
+                    g.indices.push(mapped);
+                }
+                include(&mut g.bounds, bounds);
+                self.group_bytes += g.allocation_bytes() - before;
+                if !owned.is_empty() {
+                    let pos = owned.partition_point(|&(tri, _)| tri < t);
+                    if pos < owned.len() && owned[pos].0 == t {
+                        let mut end = pos + 1;
+                        while end < owned.len() && owned[end].0 == t {
+                            end += 1;
+                        }
+                        let g = &mut self.groups[group];
+                        g.edge_lines
+                            .try_reserve((end - pos) * 2)
+                            .map_err(|_| Self::error(SolidError::Allocation))?;
+                        for &(_, [a, b]) in &owned[pos..end] {
+                            let ra = remap[a as usize];
+                            let rb = remap[b as usize];
+                            if ra != u32::MAX && rb != u32::MAX {
+                                g.edge_lines.extend([ra, rb]);
+                            }
                         }
                     }
                 }
@@ -513,6 +582,7 @@ impl Builder<'_> {
         layers: Vec<LayerId>,
         preview: PreviewStackup,
         allow_empty: bool,
+        build_spatial_index: bool,
     ) -> Result<PreparedBoard3d, SolidPrepareError> {
         self.remaining()?;
         let mut meshes = Vec::new();
@@ -612,22 +682,30 @@ impl Builder<'_> {
                 .sum::<usize>()
             + self.sources.capacity() * size_of::<Source3d>()
             + self.parts.capacity() * size_of::<SourcePart3d>();
-        let index_bytes = spatial::SpatialIndex3d::estimate_bytes(self.sources.len())
-            .saturating_add(spatial::SpatialIndex3d::estimate_bytes(pages.len()));
-        if base_bytes.saturating_add(index_bytes) > self.limits.max_allocation_bytes {
-            return Err(Self::error(SolidError::Limit {
-                resource: "spatial index bytes",
-                actual: base_bytes.saturating_add(index_bytes),
-                limit: self.limits.max_allocation_bytes,
-            }));
-        }
-        let source_index = spatial::SpatialIndex3d::build(
-            self.sources.len(),
-            |i| self.sources[i].bounds,
-            self.cancel,
-        )?;
-        let page_index =
-            spatial::SpatialIndex3d::build(pages.len(), |i| pages[i].bounds, self.cancel)?;
+        let (source_index, page_index) = if build_spatial_index {
+            let index_bytes = spatial::SpatialIndex3d::estimate_bytes(self.sources.len())
+                .saturating_add(spatial::SpatialIndex3d::estimate_bytes(pages.len()));
+            if base_bytes.saturating_add(index_bytes) > self.limits.max_allocation_bytes {
+                return Err(Self::error(SolidError::Limit {
+                    resource: "spatial index bytes",
+                    actual: base_bytes.saturating_add(index_bytes),
+                    limit: self.limits.max_allocation_bytes,
+                }));
+            }
+            (
+                spatial::SpatialIndex3d::build(
+                    self.sources.len(),
+                    |i| self.sources[i].bounds,
+                    self.cancel,
+                )?,
+                spatial::SpatialIndex3d::build(pages.len(), |i| pages[i].bounds, self.cancel)?,
+            )
+        } else {
+            (
+                spatial::SpatialIndex3d::default(),
+                spatial::SpatialIndex3d::default(),
+            )
+        };
         let scene = PreparedBoard3d {
             source_index,
             page_index,
