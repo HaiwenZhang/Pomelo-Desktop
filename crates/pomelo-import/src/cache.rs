@@ -103,12 +103,10 @@ impl TriangulationCache {
         if self.max_bytes == 0 {
             return false;
         }
-        let Some(bytes) = encode_payload(meshes) else {
+        let max_file_bytes = self.max_bytes.min(MAX_CACHE_FILE_BYTES);
+        let Some(bytes) = encode_payload(meshes, max_file_bytes) else {
             return false;
         };
-        if bytes.len() as u64 > self.max_bytes.min(MAX_CACHE_FILE_BYTES) {
-            return false;
-        }
         if fs::create_dir_all(&self.root).is_err() {
             return false;
         }
@@ -195,7 +193,7 @@ fn hash_pending_mesh(mesh: &PendingCopperMesh) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn encode_payload(meshes: &[&CopperMesh]) -> Option<Vec<u8>> {
+fn encode_payload(meshes: &[&CopperMesh], max_file_bytes: u64) -> Option<Vec<u8>> {
     let zone_count = u32::try_from(meshes.len()).ok()?;
     let mut payload_len = 4usize;
     for mesh in meshes {
@@ -205,6 +203,9 @@ fn encode_payload(meshes: &[&CopperMesh]) -> Option<Vec<u8>> {
             .checked_add(mesh.hole_chunks.len().checked_mul(48)?)?;
     }
     let total_len = HEADER_BYTES.checked_add(payload_len)?;
+    if total_len as u64 > max_file_bytes {
+        return None;
+    }
     let mut out = Vec::new();
     out.try_reserve_exact(total_len).ok()?;
     out.extend_from_slice(&MAGIC);
@@ -414,7 +415,9 @@ mod tests {
             keys.push(probe.compute_key(&[&pending]));
             meshes.push(pending.finish(&cancel).unwrap());
         }
-        let one_size = encode_payload(&[&meshes[0]]).unwrap().len() as u64;
+        let one_size = encode_payload(&[&meshes[0]], MAX_CACHE_FILE_BYTES)
+            .unwrap()
+            .len() as u64;
         // Budget fits 3 entries; writing 6 should evict older files while keeping the newest.
         let cache = TriangulationCache::with_max_bytes(dir.path().to_path_buf(), one_size * 3);
         for (idx, (key, mesh)) in keys.iter().zip(&meshes).enumerate() {

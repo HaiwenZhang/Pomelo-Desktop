@@ -409,6 +409,27 @@ fn legacy_padstack_omits_final_z2_and_v251_font_table_uses_64_byte_entries() {
 }
 
 #[test]
+fn definition_code_17_uses_1600_byte_entries_and_preserves_next_record_boundary() {
+    let mut bytes = board(181, 0);
+    let mut definitions = record(0x36, 181, 7, 36 + 2 * 1600);
+    put16(&mut definitions, 2, 17);
+    put32(&mut definitions, 16, 2);
+    put32(&mut definitions, 20, 2);
+    put32(&mut definitions, 24, 1);
+    bytes.extend(definitions);
+    bytes.extend(record(4, 181, 8, 24));
+    let index = scan(&bytes).unwrap();
+    assert_eq!(
+        index.record(RecordKey(7)).unwrap().byte_length,
+        36 + 2 * 1600
+    );
+    assert_eq!(
+        index.record(RecordKey(8)).unwrap().offset.0,
+        (START + 36 + 2 * 1600) as u32
+    );
+}
+
+#[test]
 fn embedded_binary_is_not_decoded_and_padding_preserves_the_next_record() {
     let mut bytes = board(174, 0);
     let mut property = record(0x3b, 174, 4, 180 + 4);

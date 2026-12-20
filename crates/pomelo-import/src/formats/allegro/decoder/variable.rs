@@ -739,46 +739,8 @@ impl State<'_, '_, '_, '_> {
     }
 
     fn definition_stride(&self, code: u16) -> Result<usize, ImportError> {
-        let v = self.version;
-        Ok(match code {
-            2 => 88 + usize::from(v >= 164) * 12 + usize::from(v >= 172) * 8,
-            3 => (if v >= 172 { 64 } else { 32 }) + usize::from(v >= 174) * 4,
-            4 if v < 160 => 20,
-            5 => {
-                if v < 160 {
-                    16
-                } else {
-                    28 + usize::from(v >= 175) * 4
-                }
-            }
-            6 => {
-                if v >= 172 {
-                    8
-                } else {
-                    208
-                }
-            }
-            8 => {
-                if v >= 251 {
-                    64
-                } else {
-                    32 + usize::from(v >= 174) * 4 + usize::from(v >= 172) * 32
-                }
-            }
-            11 => {
-                if v < 160 {
-                    254
-                } else {
-                    1016
-                }
-            }
-            12 => 232,
-            13 => 200,
-            15 => 20,
-            16 => 108 + usize::from(v >= 180) * 4,
-            18 => 1052,
-            _ => return Err(self.invalid("DEFINITION_CODE", u64::from(code))),
-        })
+        super::super::record_scan::definition_stride(code, self.version)
+            .ok_or_else(|| self.invalid("DEFINITION_CODE", u64::from(code)))
     }
     fn font(&mut self) -> Result<FontDefinition, ImportError> {
         self.reader.skip(8)?;
