@@ -1355,3 +1355,147 @@ fn closed_loop_traces_and_different_net_or_width_joints_behave_correctly() {
     assert_eq!(diff_board.sources.len(), 3);
     assert_eq!(diff_board.instance_count(), 3);
 }
+
+#[test]
+fn arc_line_and_arc_arc_chains_eliminate_joint_discs_and_preserve_picking() {
+    use pomelo_core::model::Arc;
+    let mut input = source();
+    input.pins.clear();
+    input.vias.clear();
+    input.zones.clear();
+    input.bounds = Bounds {
+        min: Point::new(-2.0, -2.0),
+        max: Point::new(16.0, 12.0),
+    };
+    let w = 1.0_f64;
+    let r = w * 0.5;
+    let arc_r = 2.0_f64;
+    // Line (0,0)->(4,0) -> tangent 90° CCW arc centered at (4,2) to (6,2)
+    // -> tangent 90° CW arc centered at (8,2) from (6,2) to (8,4) -> tangent line (8,4)->(12,4).
+    input.segments = vec![
+        Segment {
+            id: ObjectId(1),
+            track_id: ObjectId(10),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(0.0, 0.0),
+            b: Point::new(4.0, 0.0),
+            width: w,
+            arc: None,
+            bond_wire: None,
+        },
+        Segment {
+            id: ObjectId(2),
+            track_id: ObjectId(10),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(4.0, 0.0),
+            b: Point::new(6.0, 2.0),
+            width: w,
+            arc: Some(Arc {
+                center: Point::new(4.0, 2.0),
+                radius: arc_r,
+                start: -std::f64::consts::FRAC_PI_2,
+                sweep: std::f64::consts::FRAC_PI_2,
+            }),
+            bond_wire: None,
+        },
+        // Store reversed orientation in source to verify chain reversal works for arcs too!
+        Segment {
+            id: ObjectId(3),
+            track_id: ObjectId(10),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(8.0, 4.0),
+            b: Point::new(6.0, 2.0),
+            width: w,
+            arc: Some(Arc {
+                center: Point::new(8.0, 2.0),
+                radius: arc_r,
+                start: std::f64::consts::FRAC_PI_2,
+                sweep: std::f64::consts::FRAC_PI_2,
+            }),
+            bond_wire: None,
+        },
+        Segment {
+            id: ObjectId(4),
+            track_id: ObjectId(10),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(8.0, 4.0),
+            b: Point::new(12.0, 4.0),
+            width: w,
+            arc: None,
+            bond_wire: None,
+        },
+    ];
+    let board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup::default(),
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(board.warning_count, 0);
+    assert_eq!(board.sources.len(), 4);
+
+    // Exact analytical union area:
+    // Line 1 (4*1) + 90° arc (pi/2 * 2 * 1) + 90° arc (pi/2 * 2 * 1) + Line 4 (4*1) + 2 free caps (pi*r^2)
+    // = 8 + 2*pi + 0.25*pi = 8 + 2.25*pi = 15.0686 mm^2.
+    // With unchained round-capped arcs/lines, 3 overlapping joint discs would add +3*pi*r^2 = +2.356 mm^2!
+    let expected_area = 8.0 + 2.0 * std::f64::consts::PI * 1.0 + std::f64::consts::PI * r * r;
+    let actual_area = top_face_area_2d(&board);
+    assert!(
+        (actual_area - expected_area).abs() < 0.05,
+        "arc-line/arc-arc top area {actual_area:.4} != exact union {expected_area:.4} (discs would give {:.4})",
+        expected_area + 3.0 * std::f64::consts::PI * r * r
+    );
+
+    // Zero interior seam edges near the 3 joints: (4,0) line-arc, (6,2) arc-arc, (8,4) arc-line.
+    let joints = [(4.0_f64, 0.0_f64), (6.0, 2.0), (8.0, 4.0)];
+    for mesh in &board.meshes {
+        let edges = &mesh.indices[mesh.edges.start as usize..mesh.edges.end as usize];
+        for line in edges.as_chunks::<2>().0 {
+            let a = mesh.vertices[line[0] as usize].position;
+            let b = mesh.vertices[line[1] as usize].position;
+            let mx = f64::from(a[0] + b[0]) * 0.5 + board.origin.x;
+            let my = f64::from(a[1] + b[1]) * 0.5 + board.origin.y;
+            for &(jx, jy) in &joints {
+                let dist = (mx - jx).hypot(my - jy);
+                assert!(
+                    dist > 0.35,
+                    "unexpected interior seam/disc edge with midpoint ({mx:.3}, {my:.3}) near joint ({jx}, {jy})"
+                );
+            }
+        }
+    }
+
+    // Per-segment picking hits each original segment (line 1, arc 2, reversed arc 3, line 4).
+    let display = BoardDisplay::default();
+    let materials = board.materials(&input, &display, &MaterialOptions::plain());
+    let arc2_mid = (
+        4.0 + arc_r * (-std::f64::consts::FRAC_PI_4).cos(),
+        2.0 + arc_r * (-std::f64::consts::FRAC_PI_4).sin(),
+    );
+    let arc3_mid = (
+        8.0 + arc_r * (3.0 * std::f64::consts::FRAC_PI_4).cos(),
+        2.0 + arc_r * (3.0 * std::f64::consts::FRAC_PI_4).sin(),
+    );
+    for (x, y, expected_id) in [
+        (2.0, 0.0, 1),
+        (arc2_mid.0, arc2_mid.1, 2),
+        (arc3_mid.0, arc3_mid.1, 3),
+        (10.0, 4.0, 4),
+    ] {
+        let ray = PickRay3d {
+            origin: [x, y, 5.0],
+            direction: [0.0, 0.0, -1.0],
+            length: 10.0,
+        };
+        assert_eq!(
+            board.pick(ray, &materials, pomelo_core::picking::PickFilter::default()),
+            Some(SelectedObject::Segment(ObjectId(expected_id))),
+            "ray at ({x:.3}, {y:.3}) must pick Segment({expected_id})"
+        );
+    }
+}

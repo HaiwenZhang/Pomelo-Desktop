@@ -331,14 +331,7 @@ impl PreparedBoard3d {
                 )
                 .map_err(fail)?;
                 if cuts.is_empty() {
-                    let length = segment.a.distance(segment.b);
-                    if segment.arc.is_none()
-                        && segment.bond_wire.is_none()
-                        && length.is_finite()
-                        && length > 1e-9
-                        && segment.width.is_finite()
-                        && segment.width > 0.0
-                    {
+                    if trace_chain::is_chain_eligible(segment) {
                         eligible_straight.push(seg_idx);
                     } else {
                         builder.add_trace(segment, z, preview.chord_mm)?;
