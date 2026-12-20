@@ -47,9 +47,10 @@ impl Device<'_> {
         });
         {
             let mut mapped = raw.slice(..).get_mapped_range_mut()?;
-            let dst: &mut [u8] = &mut mapped;
-            dst[..data.len()].copy_from_slice(data);
-            dst[data.len()..].fill(0);
+            mapped.slice(..data.len()).copy_from_slice(data);
+            if data.len() < aligned {
+                mapped.slice(data.len()..).fill(0);
+            }
         }
         raw.unmap();
         Ok(Buffer {
