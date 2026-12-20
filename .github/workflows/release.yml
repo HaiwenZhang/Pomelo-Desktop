@@ -82,8 +82,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.1
-      - name: Install icon packaging tool
-        run: command -v magick >/dev/null || brew install imagemagick
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p pomelo-core -p pomelo-import --locked
       - run: cargo test -p pomelo-render --features native-gpu --lib --locked
