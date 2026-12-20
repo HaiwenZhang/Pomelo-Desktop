@@ -1499,3 +1499,115 @@ fn arc_line_and_arc_arc_chains_eliminate_joint_discs_and_preserve_picking() {
         );
     }
 }
+
+#[test]
+fn small_radius_arcs_enforce_angular_subdivision_and_encode_smooth_wall_normals() {
+    use pomelo_core::model::Arc;
+    let mut input = source();
+    input.pins.clear();
+    input.vias.clear();
+    input.zones.clear();
+    input.bounds = Bounds {
+        min: Point::new(-1.0, -1.0),
+        max: Point::new(4.0, 4.0),
+    };
+    let w = 0.1_f64;
+    let arc_r = 0.2_f64;
+    // Small-radius 45 deg bend connecting two straight traces: previously only 2 steps!
+    let end_ang = -std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+    let arc_end = Point::new(1.0 + arc_r * end_ang.cos(), arc_r + arc_r * end_ang.sin());
+    let out_dir = Point::new(-end_ang.sin(), end_ang.cos());
+    input.segments = vec![
+        Segment {
+            id: ObjectId(1),
+            track_id: ObjectId(1),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(0.0, 0.0),
+            b: Point::new(1.0, 0.0),
+            width: w,
+            arc: None,
+            bond_wire: None,
+        },
+        Segment {
+            id: ObjectId(2),
+            track_id: ObjectId(1),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(1.0, 0.0),
+            b: arc_end,
+            width: w,
+            arc: Some(Arc {
+                center: Point::new(1.0, arc_r),
+                radius: arc_r,
+                start: -std::f64::consts::FRAC_PI_2,
+                sweep: std::f64::consts::FRAC_PI_4,
+            }),
+            bond_wire: None,
+        },
+        Segment {
+            id: ObjectId(3),
+            track_id: ObjectId(1),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: arc_end,
+            b: Point::new(arc_end.x + out_dir.x, arc_end.y + out_dir.y),
+            width: w,
+            arc: None,
+            bond_wire: None,
+        },
+    ];
+
+    let fine = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup::default(), // chord_mm = 0.005 -> <= 7.5 deg step (6 steps for 45 deg)
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let coarse = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup {
+            chord_mm: 0.02,
+            ..PreviewStackup::default()
+        },
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(fine.warning_count, 0);
+    assert_eq!(coarse.warning_count, 0);
+    // Fine mode must have strictly more vertices than coarse mode and >= 6 steps on the 45° arc.
+    assert!(
+        fine.vertex_count() > coarse.vertex_count(),
+        "fine ({}) should be more subdivided than coarse ({})",
+        fine.vertex_count(),
+        coarse.vertex_count()
+    );
+    // Arc segment (source id 2) should have >= 6 steps -> at least 7 stations * 4 verts = 28 verts
+    // and every curved vertex must carry a unit-length horizontal smooth normal (w == 1.0).
+    let arc_source = fine
+        .sources
+        .iter()
+        .find(|s| s.object == SelectedObject::Segment(ObjectId(2)))
+        .expect("arc source");
+    let mut smooth_verts = 0usize;
+    for part in &fine.parts[arc_source.parts.clone()] {
+        let mesh = &fine.meshes[part.mesh];
+        for &idx in &mesh.indices[part.indices.start as usize..part.indices.end as usize] {
+            let n = mesh.vertices[idx as usize].normal;
+            if n[3] > 0.99 {
+                let len = n[0].hypot(n[1]);
+                assert!(
+                    (len - 1.0).abs() < 1e-4 && n[2].abs() < 1e-6,
+                    "smooth arc normal must be unit horizontal: {n:?}"
+                );
+                smooth_verts += 1;
+            }
+        }
+    }
+    assert!(
+        smooth_verts >= 6 * 12,
+        "expected >= 6 subdivided steps with smooth normals on 45° arc, got {smooth_verts} refs"
+    );
+}

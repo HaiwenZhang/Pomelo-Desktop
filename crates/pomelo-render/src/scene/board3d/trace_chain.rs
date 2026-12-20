@@ -26,6 +26,10 @@ const STRAIGHT_COLLINEAR_SIN_EPS: f64 = 1e-6;
 /// Treat tangent arc-line / arc-arc joins within ~1.1 deg (`|sin| < 0.02`, `dot > 0`) as
 /// smooth tangent continuations to absorb integer DB-unit endpoint rounding in `.brd` files.
 const ARC_TANGENT_SIN_EPS: f64 = 0.02;
+/// Maximum angular step for full-detail 3D arcs and round corners: 7.5 deg (48 segments / circle).
+const MAX_FINE_ARC_ANGLE: f64 = std::f64::consts::PI / 24.0;
+/// Maximum angular step for coarse/low-memory 3D detail (`chord_mm >= 0.015`): 11.25 deg (32 / circle).
+const MAX_COARSE_ARC_ANGLE: f64 = std::f64::consts::PI / 16.0;
 
 type EndpointKey = (i64, i64);
 type GroupKey = (LayerId, NetId, u64);
@@ -205,10 +209,11 @@ fn arc_steps(outer_radius: f64, sweep: f64, tolerance: f64) -> usize {
 #[derive(Clone, Copy)]
 enum JointKind {
     Free,
-    /// Collinear or tangent continuation sharing the exact seam `(left, right)`.
+    /// Collinear or tangent continuation sharing the exact seam `(left, right)` and left `normal`.
     Collinear {
         left: Point,
         right: Point,
+        normal: Point,
     },
     Left {
         m_in: Point,
@@ -259,6 +264,7 @@ fn compute_joint(prev: OrientedSeg, next: OrientedSeg, radius: f64) -> Option<Jo
         return Some(JointKind::Collinear {
             left: Point::new(p.x + radius * n.x, p.y + radius * n.y),
             right: Point::new(p.x - radius * n.x, p.y - radius * n.y),
+            normal: n,
         });
     }
     let denom = 1.0 + dot;
@@ -613,24 +619,38 @@ fn emit_chain(
 }
 
 fn arc_angular_step(radius: f64, tolerance: f64) -> f64 {
+    let max_angle = if tolerance >= 0.015 {
+        MAX_COARSE_ARC_ANGLE
+    } else {
+        MAX_FINE_ARC_ANGLE
+    };
     if !radius.is_finite() || radius <= 0.0 || !tolerance.is_finite() || tolerance <= 0.0 {
-        return std::f64::consts::FRAC_PI_4;
+        return max_angle;
     }
-    let ratio = (1.0 - tolerance / radius).clamp(-1.0, 1.0);
+    let ratio = (1.0 - (tolerance * 0.5) / radius).clamp(-1.0, 1.0);
     let step = 2.0 * ratio.acos();
     if step.is_finite() && step > 1e-4 {
-        step
+        step.min(max_angle)
     } else {
-        std::f64::consts::FRAC_PI_4
+        max_angle
     }
 }
 
 #[derive(Clone, Copy)]
 struct PerimeterVertex {
     point: Point,
+    /// `[nx, ny, 0.0, 1.0]` for smooth curved walls; `[0.0; 4]` for crisp sharp corners.
+    smooth_normal: [f32; 4],
     external_next: bool,
     sharp_vertical: bool,
 }
+
+#[inline]
+fn radial_normal(nx: f64, ny: f64) -> [f32; 4] {
+    [nx as f32, ny as f32, 0.0, 1.0]
+}
+
+const FLAT_NORMAL: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
 
 #[allow(clippy::too_many_arguments)]
 fn extrude_straight_segment(
@@ -745,9 +765,11 @@ fn extrude_arc_segment(
         arc.radius - radius
     };
 
-    // Build interior left/right station chains `[0..=steps]`.
+    // Build interior left/right station chains `[0..=steps]` with smooth outward radial normals.
     let mut left_pts = Vec::with_capacity(steps + 1);
     let mut right_pts = Vec::with_capacity(steps + 1);
+    let mut left_normals = Vec::with_capacity(steps + 1);
+    let mut right_normals = Vec::with_capacity(steps + 1);
     for k in 0..=steps {
         let ang = arc.start + arc.sweep * (k as f64) / (steps as f64);
         let (s, c) = ang.sin_cos();
@@ -759,9 +781,16 @@ fn extrude_arc_segment(
             arc.center.x + r_right * c,
             arc.center.y + r_right * s,
         ));
+        if arc.sweep > 0.0 {
+            left_normals.push(radial_normal(-c, -s));
+            right_normals.push(radial_normal(c, s));
+        } else {
+            left_normals.push(radial_normal(c, s));
+            right_normals.push(radial_normal(-c, -s));
+        }
     }
 
-    // Snap start and end stations to the exact shared joint vertices.
+    // Snap start and end stations to the exact shared joint vertices and normals.
     let mut start_cap: Vec<PerimeterVertex> = Vec::new();
     match start_joint {
         JointKind::Free => {
@@ -773,11 +802,19 @@ fn extrude_arc_segment(
                 seg.a.x - radius * seg.n_start.x,
                 seg.a.y - radius * seg.n_start.y,
             );
+            left_normals[0] = radial_normal(seg.n_start.x, seg.n_start.y);
+            right_normals[0] = radial_normal(-seg.n_start.x, -seg.n_start.y);
             push_start_boundary(&mut start_cap, seg, start_joint, radius, cap_angular_step);
         }
-        JointKind::Collinear { left, right } => {
+        JointKind::Collinear {
+            left,
+            right,
+            normal,
+        } => {
             left_pts[0] = left;
             right_pts[0] = right;
+            left_normals[0] = radial_normal(normal.x, normal.y);
+            right_normals[0] = radial_normal(-normal.x, -normal.y);
         }
         JointKind::Left { m_in, .. } => {
             left_pts[0] = m_in;
@@ -785,6 +822,8 @@ fn extrude_arc_segment(
                 seg.a.x - radius * seg.n_start.x,
                 seg.a.y - radius * seg.n_start.y,
             );
+            left_normals[0] = FLAT_NORMAL;
+            right_normals[0] = radial_normal(-seg.n_start.x, -seg.n_start.y);
             push_start_boundary(&mut start_cap, seg, start_joint, radius, cap_angular_step);
         }
         JointKind::Right { m_in, .. } => {
@@ -793,6 +832,8 @@ fn extrude_arc_segment(
                 seg.a.y + radius * seg.n_start.y,
             );
             right_pts[0] = m_in;
+            left_normals[0] = radial_normal(seg.n_start.x, seg.n_start.y);
+            right_normals[0] = FLAT_NORMAL;
             push_start_boundary(&mut start_cap, seg, start_joint, radius, cap_angular_step);
         }
     }
@@ -810,11 +851,19 @@ fn extrude_arc_segment(
                 seg.b.x - radius * seg.n_end.x,
                 seg.b.y - radius * seg.n_end.y,
             );
+            left_normals[steps] = radial_normal(seg.n_end.x, seg.n_end.y);
+            right_normals[steps] = radial_normal(-seg.n_end.x, -seg.n_end.y);
             push_end_boundary(&mut end_cap, seg, end_joint, radius, cap_angular_step);
         }
-        JointKind::Collinear { left, right } => {
+        JointKind::Collinear {
+            left,
+            right,
+            normal,
+        } => {
             left_pts[steps] = left;
             right_pts[steps] = right;
+            left_normals[steps] = radial_normal(normal.x, normal.y);
+            right_normals[steps] = radial_normal(-normal.x, -normal.y);
         }
         JointKind::Left {
             m_in, sharp_inner, ..
@@ -824,6 +873,8 @@ fn extrude_arc_segment(
                 seg.b.x - radius * seg.n_end.x,
                 seg.b.y - radius * seg.n_end.y,
             );
+            left_normals[steps] = FLAT_NORMAL;
+            right_normals[steps] = radial_normal(-seg.n_end.x, -seg.n_end.y);
             end_sharp_left = sharp_inner;
             push_end_boundary(&mut end_cap, seg, end_joint, radius, cap_angular_step);
         }
@@ -835,6 +886,8 @@ fn extrude_arc_segment(
                 seg.b.y + radius * seg.n_end.y,
             );
             right_pts[steps] = m_in;
+            left_normals[steps] = radial_normal(seg.n_end.x, seg.n_end.y);
+            right_normals[steps] = FLAT_NORMAL;
             end_sharp_right = sharp_inner;
             push_end_boundary(&mut end_cap, seg, end_joint, radius, cap_angular_step);
         }
@@ -849,15 +902,14 @@ fn extrude_arc_segment(
         }
     }
 
-    // Assemble unique 2D vertex table:
-    // - `left_pts[0..=steps]` at indices `0..=steps`
-    // - `right_pts[0..=steps]` at indices `(steps+1)..=(2*steps+1)`
-    // - interior points of `start_cap` (`1..start_cap.len()-1`)
-    // - interior points of `end_cap` (`1..end_cap.len()-1`)
-    let mut pts_2d: Vec<Point> =
-        Vec::with_capacity((steps + 1) * 2 + start_cap.len() + end_cap.len());
+    // Assemble unique 2D vertex table + matching smooth wall normals:
+    let cap_extra = start_cap.len() + end_cap.len();
+    let mut pts_2d: Vec<Point> = Vec::with_capacity((steps + 1) * 2 + cap_extra);
+    let mut normals_2d: Vec<[f32; 4]> = Vec::with_capacity((steps + 1) * 2 + cap_extra);
     pts_2d.extend_from_slice(&left_pts);
     pts_2d.extend_from_slice(&right_pts);
+    normals_2d.extend_from_slice(&left_normals);
+    normals_2d.extend_from_slice(&right_normals);
 
     let left_idx = |k: usize| k as u32;
     let right_idx = |k: usize| (steps + 1 + k) as u32;
@@ -868,6 +920,7 @@ fn extrude_arc_segment(
         for pv in &start_cap[1..start_cap.len() - 1] {
             let idx = pts_2d.len() as u32;
             pts_2d.push(pv.point);
+            normals_2d.push(pv.smooth_normal);
             start_cap_indices.push(idx);
         }
         start_cap_indices.push(right_idx(0));
@@ -879,6 +932,7 @@ fn extrude_arc_segment(
         for pv in &end_cap[1..end_cap.len() - 1] {
             let idx = pts_2d.len() as u32;
             pts_2d.push(pv.point);
+            normals_2d.push(pv.smooth_normal);
             end_cap_indices.push(idx);
         }
         end_cap_indices.push(left_idx(steps));
@@ -894,7 +948,7 @@ fn extrude_arc_segment(
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     let mut vertices = Vec::with_capacity(n * 2);
-    for &p in &pts_2d {
+    for (&p, &normal) in pts_2d.iter().zip(&normals_2d) {
         min_x = min_x.min(p.x);
         min_y = min_y.min(p.y);
         max_x = max_x.max(p.x);
@@ -906,16 +960,16 @@ fn extrude_arc_segment(
         }
         vertices.push(Vertex3d {
             position: [x, y, z1 as f32, 1.0],
-            normal: [0.0, 0.0, 1.0, 0.0],
+            normal,
             owner: [0; 4],
         });
     }
-    for &p in &pts_2d {
+    for (&p, &normal) in pts_2d.iter().zip(&normals_2d) {
         let x = (p.x - origin.x) as f32;
         let y = (p.y - origin.y) as f32;
         vertices.push(Vertex3d {
             position: [x, y, z0 as f32, 1.0],
-            normal: [0.0, 0.0, -1.0, 0.0],
+            normal,
             owner: [0; 4],
         });
     }
@@ -1045,7 +1099,7 @@ fn build_ring_vertices(
         }
         vertices.push(Vertex3d {
             position: [x, y, z1 as f32, 1.0],
-            normal: [0.0, 0.0, 1.0, 0.0],
+            normal: pv.smooth_normal,
             owner: [0; 4],
         });
     }
@@ -1054,7 +1108,7 @@ fn build_ring_vertices(
         let y = (pv.point.y - origin.y) as f32;
         vertices.push(Vertex3d {
             position: [x, y, z0 as f32, 1.0],
-            normal: [0.0, 0.0, -1.0, 0.0],
+            normal: pv.smooth_normal,
             owner: [0; 4],
         });
     }
@@ -1079,25 +1133,33 @@ fn push_start_boundary(
             let start_angle = seg.n_start.y.atan2(seg.n_start.x);
             let steps = (std::f64::consts::PI / angular_step)
                 .ceil()
-                .clamp(4.0, 32.0) as usize;
+                .clamp(4.0, 48.0) as usize;
             for k in 0..=steps {
                 let ang = start_angle + std::f64::consts::PI * (k as f64) / (steps as f64);
-                let p = Point::new(seg.a.x + radius * ang.cos(), seg.a.y + radius * ang.sin());
+                let (s, c) = ang.sin_cos();
+                let p = Point::new(seg.a.x + radius * c, seg.a.y + radius * s);
                 ring.push(PerimeterVertex {
                     point: p,
+                    smooth_normal: radial_normal(c, s),
                     external_next: true,
                     sharp_vertical: false,
                 });
             }
         }
-        JointKind::Collinear { left, right } => {
+        JointKind::Collinear {
+            left,
+            right,
+            normal,
+        } => {
             ring.push(PerimeterVertex {
                 point: left,
+                smooth_normal: radial_normal(normal.x, normal.y),
                 external_next: false,
                 sharp_vertical: false,
             });
             ring.push(PerimeterVertex {
                 point: right,
+                smooth_normal: radial_normal(-normal.x, -normal.y),
                 external_next: true,
                 sharp_vertical: false,
             });
@@ -1111,21 +1173,26 @@ fn push_start_boundary(
         } => {
             ring.push(PerimeterVertex {
                 point: m_in,
+                smooth_normal: FLAT_NORMAL,
                 external_next: false,
                 sharp_vertical: false,
             });
-            let steps = (half_theta / angular_step).ceil().clamp(1.0, 16.0) as usize;
+            let steps = (half_theta / angular_step).ceil().clamp(1.0, 24.0) as usize;
             let mid_angle = start_angle + half_theta;
+            let (ms, mc) = mid_angle.sin_cos();
             ring.push(PerimeterVertex {
                 point: o_mid,
+                smooth_normal: radial_normal(mc, ms),
                 external_next: true,
                 sharp_vertical: false,
             });
             for k in 1..steps {
                 let ang = mid_angle + half_theta * (k as f64) / (steps as f64);
-                let p = Point::new(seg.a.x + radius * ang.cos(), seg.a.y + radius * ang.sin());
+                let (s, c) = ang.sin_cos();
+                let p = Point::new(seg.a.x + radius * c, seg.a.y + radius * s);
                 ring.push(PerimeterVertex {
                     point: p,
+                    smooth_normal: radial_normal(c, s),
                     external_next: true,
                     sharp_vertical: false,
                 });
@@ -1136,6 +1203,7 @@ fn push_start_boundary(
             );
             ring.push(PerimeterVertex {
                 point: o1,
+                smooth_normal: radial_normal(-seg.n_start.x, -seg.n_start.y),
                 external_next: true,
                 sharp_vertical: false,
             });
@@ -1152,28 +1220,34 @@ fn push_start_boundary(
                 seg.a.y + radius * seg.n_start.y,
             );
             let o1_angle = mid_angle - half_theta;
-            let steps = (half_theta / angular_step).ceil().clamp(1.0, 16.0) as usize;
+            let steps = (half_theta / angular_step).ceil().clamp(1.0, 24.0) as usize;
             ring.push(PerimeterVertex {
                 point: o1,
+                smooth_normal: radial_normal(seg.n_start.x, seg.n_start.y),
                 external_next: true,
                 sharp_vertical: false,
             });
             for k in 1..steps {
                 let ang = o1_angle + half_theta * (k as f64) / (steps as f64);
-                let p = Point::new(seg.a.x + radius * ang.cos(), seg.a.y + radius * ang.sin());
+                let (s, c) = ang.sin_cos();
+                let p = Point::new(seg.a.x + radius * c, seg.a.y + radius * s);
                 ring.push(PerimeterVertex {
                     point: p,
+                    smooth_normal: radial_normal(c, s),
                     external_next: true,
                     sharp_vertical: false,
                 });
             }
+            let (ms, mc) = mid_angle.sin_cos();
             ring.push(PerimeterVertex {
                 point: o_mid,
+                smooth_normal: radial_normal(mc, ms),
                 external_next: false,
                 sharp_vertical: false,
             });
             ring.push(PerimeterVertex {
                 point: m_in,
+                smooth_normal: FLAT_NORMAL,
                 external_next: true,
                 sharp_vertical: false,
             });
@@ -1193,25 +1267,33 @@ fn push_end_boundary(
             let start_angle = (-seg.n_end.y).atan2(-seg.n_end.x);
             let steps = (std::f64::consts::PI / angular_step)
                 .ceil()
-                .clamp(4.0, 32.0) as usize;
+                .clamp(4.0, 48.0) as usize;
             for k in 0..=steps {
                 let ang = start_angle + std::f64::consts::PI * (k as f64) / (steps as f64);
-                let p = Point::new(seg.b.x + radius * ang.cos(), seg.b.y + radius * ang.sin());
+                let (s, c) = ang.sin_cos();
+                let p = Point::new(seg.b.x + radius * c, seg.b.y + radius * s);
                 ring.push(PerimeterVertex {
                     point: p,
+                    smooth_normal: radial_normal(c, s),
                     external_next: true,
                     sharp_vertical: false,
                 });
             }
         }
-        JointKind::Collinear { left, right } => {
+        JointKind::Collinear {
+            left,
+            right,
+            normal,
+        } => {
             ring.push(PerimeterVertex {
                 point: right,
+                smooth_normal: radial_normal(-normal.x, -normal.y),
                 external_next: false,
                 sharp_vertical: false,
             });
             ring.push(PerimeterVertex {
                 point: left,
+                smooth_normal: radial_normal(normal.x, normal.y),
                 external_next: true,
                 sharp_vertical: false,
             });
@@ -1227,28 +1309,35 @@ fn push_end_boundary(
                 seg.b.x - radius * seg.n_end.x,
                 seg.b.y - radius * seg.n_end.y,
             );
-            let steps = (half_theta / angular_step).ceil().clamp(1.0, 16.0) as usize;
+            let steps = (half_theta / angular_step).ceil().clamp(1.0, 24.0) as usize;
             ring.push(PerimeterVertex {
                 point: o0,
+                smooth_normal: radial_normal(-seg.n_end.x, -seg.n_end.y),
                 external_next: true,
                 sharp_vertical: false,
             });
             for k in 1..steps {
                 let ang = start_angle + half_theta * (k as f64) / (steps as f64);
-                let p = Point::new(seg.b.x + radius * ang.cos(), seg.b.y + radius * ang.sin());
+                let (s, c) = ang.sin_cos();
+                let p = Point::new(seg.b.x + radius * c, seg.b.y + radius * s);
                 ring.push(PerimeterVertex {
                     point: p,
+                    smooth_normal: radial_normal(c, s),
                     external_next: true,
                     sharp_vertical: false,
                 });
             }
+            let mid_angle = start_angle + half_theta;
+            let (ms, mc) = mid_angle.sin_cos();
             ring.push(PerimeterVertex {
                 point: o_mid,
+                smooth_normal: radial_normal(mc, ms),
                 external_next: false,
                 sharp_vertical: false,
             });
             ring.push(PerimeterVertex {
                 point: m_in,
+                smooth_normal: FLAT_NORMAL,
                 external_next: true,
                 sharp_vertical: sharp_inner,
             });
@@ -1262,20 +1351,25 @@ fn push_end_boundary(
         } => {
             ring.push(PerimeterVertex {
                 point: m_in,
+                smooth_normal: FLAT_NORMAL,
                 external_next: false,
                 sharp_vertical: sharp_inner,
             });
-            let steps = (half_theta / angular_step).ceil().clamp(1.0, 16.0) as usize;
+            let steps = (half_theta / angular_step).ceil().clamp(1.0, 24.0) as usize;
+            let (ms, mc) = mid_angle.sin_cos();
             ring.push(PerimeterVertex {
                 point: o_mid,
+                smooth_normal: radial_normal(mc, ms),
                 external_next: true,
                 sharp_vertical: false,
             });
             for k in 1..steps {
                 let ang = mid_angle + half_theta * (k as f64) / (steps as f64);
-                let p = Point::new(seg.b.x + radius * ang.cos(), seg.b.y + radius * ang.sin());
+                let (s, c) = ang.sin_cos();
+                let p = Point::new(seg.b.x + radius * c, seg.b.y + radius * s);
                 ring.push(PerimeterVertex {
                     point: p,
+                    smooth_normal: radial_normal(c, s),
                     external_next: true,
                     sharp_vertical: false,
                 });
@@ -1286,6 +1380,7 @@ fn push_end_boundary(
             );
             ring.push(PerimeterVertex {
                 point: o0,
+                smooth_normal: radial_normal(seg.n_end.x, seg.n_end.y),
                 external_next: true,
                 sharp_vertical: false,
             });
