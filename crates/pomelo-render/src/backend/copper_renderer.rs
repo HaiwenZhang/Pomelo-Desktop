@@ -534,7 +534,7 @@ impl BoardRenderer {
     pub fn cache_statistics(&self) -> super::board_cache::BoardCacheStatistics {
         self.cache_telemetry.snapshot()
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn set_progressive_budget(&mut self, budget: std::time::Duration) {
         if let Some(cache) = self.cache.as_mut() {
             cache.set_progressive_budget(budget);

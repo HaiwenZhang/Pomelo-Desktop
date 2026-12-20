@@ -420,7 +420,7 @@ impl<S: InstanceSource> TraceRenderer<S> {
             .as_ref()
             .is_some_and(|cache| Arc::ptr_eq(&cache.source, source) && cache.ready())
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn has_union_scratch(&self) -> bool {
         self.pipeline
             .as_ref()

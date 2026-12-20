@@ -452,7 +452,7 @@ impl BoardCache {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn set_progressive_budget(&mut self, budget: Duration) {
         self.progressive_budget = budget;
     }

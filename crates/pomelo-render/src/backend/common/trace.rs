@@ -276,7 +276,7 @@ pub(crate) struct Pipeline {
     atlas: Option<std::collections::BTreeMap<u16, super::driver::Atlas>>,
 }
 impl Pipeline {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn has_scratch(&self) -> bool {
         self.scratch.borrow().is_some()
     }
