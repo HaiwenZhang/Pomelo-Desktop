@@ -8,6 +8,7 @@ use super::super::common::driver::{
 };
 use super::super::wgsl as shaders;
 use anyhow::{Context as _, ensure};
+use metal::foreign_types::ForeignType;
 use metal::objc::{msg_send, sel, sel_impl};
 use metal::*;
 pub(crate) use solid::SolidPipeline;
@@ -15,6 +16,33 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
 };
+
+#[inline]
+fn stencil_mode_index(mode: StencilMode) -> usize {
+    match mode {
+        StencilMode::Inherited => 0,
+        StencilMode::Clear => 1,
+        StencilMode::Exterior => 2,
+        StencilMode::Holes => 3,
+        StencilMode::Toggle => 4,
+        StencilMode::ApplyOuter => 5,
+        StencilMode::ApplyHole => 6,
+        StencilMode::ClearScratch => 7,
+        StencilMode::Shade => 8,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct EncoderState {
+    pipeline_ptr: usize,
+    depth_stencil_ptr: usize,
+    stencil_ref: Option<u32>,
+    cull_set: bool,
+    scissor: Option<[u64; 4]>,
+    vertex_buf_ptr: usize,
+    vertex_size: Option<u32>,
+    atlas_tex_ptr: usize,
+}
 pub(crate) struct Buffer {
     raw: metal::Buffer,
     size: usize,
@@ -31,9 +59,9 @@ pub(crate) struct Atlas {
     sampler: SamplerState,
 }
 pub(crate) struct Pipeline {
-    strip: BTreeMap<bool, RenderPipelineState>,
-    triangles: BTreeMap<bool, RenderPipelineState>,
-    states: BTreeMap<(StencilMode, bool), DepthStencilState>,
+    strip: [RenderPipelineState; 2],
+    triangles: [RenderPipelineState; 2],
+    states: [[DepthStencilState; 2]; 9],
 }
 pub(crate) struct TraceScratch {
     pub(crate) size: [u32; 2],
@@ -72,6 +100,7 @@ pub(crate) struct Device<'a> {
     opacity: f32,
     stencil: RefCell<Option<Texture>>,
     encoder: RefCell<Option<RenderCommandEncoder>>,
+    encoder_state: Cell<EncoderState>,
     active: Cell<bool>,
     offscreen: RefCell<Option<OffscreenTarget>>,
     override_opacity: Cell<Option<f32>>,
@@ -87,6 +116,7 @@ impl<'a> Device<'a> {
             opacity: context.target.opacity,
             stencil: RefCell::new(None),
             encoder: RefCell::new(None),
+            encoder_state: Cell::new(EncoderState::default()),
             active: Cell::new(false),
             offscreen: RefCell::new(None),
             override_opacity: Cell::new(None),
@@ -233,12 +263,39 @@ impl<'a> Device<'a> {
         } else {
             None
         };
-        let mut pipeline = Pipeline {
-            strip: BTreeMap::new(),
-            triangles: BTreeMap::new(),
-            states: BTreeMap::new(),
-        };
-        for mode in [
+        let make_pipeline =
+            |color_write: bool, use_clear: bool| -> anyhow::Result<RenderPipelineState> {
+                let desc = RenderPipelineDescriptor::new();
+                desc.set_vertex_function(Some(if use_clear {
+                    clear.as_ref().unwrap_or(&vertex)
+                } else {
+                    &vertex
+                }));
+                desc.set_fragment_function(Some(&fragment));
+                desc.set_stencil_attachment_pixel_format(MTLPixelFormat::Stencil8);
+                desc.set_raster_sample_count(self.color.sample_count());
+                let color = desc
+                    .color_attachments()
+                    .object_at(0)
+                    .context("GPU_COLOR_DESCRIPTOR")?;
+                color.set_pixel_format(self.format);
+                color.set_write_mask(if color_write {
+                    MTLColorWriteMask::All
+                } else {
+                    MTLColorWriteMask::empty()
+                });
+                color.set_blending_enabled(true);
+                color.set_source_rgb_blend_factor(MTLBlendFactor::SourceAlpha);
+                color.set_destination_rgb_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
+                color.set_source_alpha_blend_factor(MTLBlendFactor::One);
+                color.set_destination_alpha_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
+                self.raw
+                    .new_render_pipeline_state(&desc)
+                    .map_err(|e| anyhow::anyhow!(e))
+            };
+        let triangles = [make_pipeline(false, false)?, make_pipeline(true, false)?];
+        let strip = [make_pipeline(false, true)?, make_pipeline(true, true)?];
+        let modes = [
             StencilMode::Inherited,
             StencilMode::Clear,
             StencilMode::Exterior,
@@ -248,76 +305,44 @@ impl<'a> Device<'a> {
             StencilMode::ApplyHole,
             StencilMode::ClearScratch,
             StencilMode::Shade,
-        ] {
-            for inherited in [false, true] {
-                if !pipeline.strip.contains_key(&mode.color()) {
-                    let desc = RenderPipelineDescriptor::new();
-                    desc.set_vertex_function(Some(&vertex));
-                    desc.set_fragment_function(Some(&fragment));
-                    desc.set_stencil_attachment_pixel_format(MTLPixelFormat::Stencil8);
-                    desc.set_raster_sample_count(self.color.sample_count());
-                    let color = desc
-                        .color_attachments()
-                        .object_at(0)
-                        .context("GPU_COLOR_DESCRIPTOR")?;
-                    color.set_pixel_format(self.format);
-                    color.set_write_mask(if mode.color() {
-                        MTLColorWriteMask::All
-                    } else {
-                        MTLColorWriteMask::empty()
-                    });
-                    color.set_blending_enabled(true);
-                    color.set_source_rgb_blend_factor(MTLBlendFactor::SourceAlpha);
-                    color.set_destination_rgb_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
-                    color.set_source_alpha_blend_factor(MTLBlendFactor::One);
-                    color.set_destination_alpha_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
-                    pipeline.triangles.insert(
-                        mode.color(),
-                        self.raw
-                            .new_render_pipeline_state(&desc)
-                            .map_err(|e| anyhow::anyhow!(e))?,
-                    );
-                    if let Some(clear) = &clear {
-                        desc.set_vertex_function(Some(clear));
-                    }
-                    pipeline.strip.insert(
-                        mode.color(),
-                        self.raw
-                            .new_render_pipeline_state(&desc)
-                            .map_err(|e| anyhow::anyhow!(e))?,
-                    );
-                }
-                let (read, write, _, equal, invert, zero) = mode.state(inherited);
-                let stencil = StencilDescriptor::new();
-                stencil.set_read_mask(read);
-                stencil.set_write_mask(write);
-                stencil.set_stencil_compare_function(if equal {
-                    MTLCompareFunction::Equal
-                } else {
-                    MTLCompareFunction::Always
-                });
-                stencil.set_stencil_failure_operation(MTLStencilOperation::Keep);
-                stencil.set_depth_failure_operation(MTLStencilOperation::Keep);
-                stencil.set_depth_stencil_pass_operation(if invert {
-                    MTLStencilOperation::Invert
-                } else if zero {
-                    MTLStencilOperation::Zero
-                } else if write != 0 {
-                    MTLStencilOperation::Replace
-                } else {
-                    MTLStencilOperation::Keep
-                });
-                let depth = DepthStencilDescriptor::new();
-                depth.set_depth_compare_function(MTLCompareFunction::Always);
-                depth.set_depth_write_enabled(false);
-                depth.set_front_face_stencil(Some(&stencil));
-                depth.set_back_face_stencil(Some(&stencil));
-                pipeline
-                    .states
-                    .insert((mode, inherited), self.raw.new_depth_stencil_state(&depth));
-            }
-        }
-        Ok(pipeline)
+        ];
+        let make_state = |mode: StencilMode, inherited: bool| {
+            let (read, write, _, equal, invert, zero) = mode.state(inherited);
+            let stencil = StencilDescriptor::new();
+            stencil.set_read_mask(read);
+            stencil.set_write_mask(write);
+            stencil.set_stencil_compare_function(if equal {
+                MTLCompareFunction::Equal
+            } else {
+                MTLCompareFunction::Always
+            });
+            stencil.set_stencil_failure_operation(MTLStencilOperation::Keep);
+            stencil.set_depth_failure_operation(MTLStencilOperation::Keep);
+            stencil.set_depth_stencil_pass_operation(if invert {
+                MTLStencilOperation::Invert
+            } else if zero {
+                MTLStencilOperation::Zero
+            } else if write != 0 {
+                MTLStencilOperation::Replace
+            } else {
+                MTLStencilOperation::Keep
+            });
+            let depth = DepthStencilDescriptor::new();
+            depth.set_depth_compare_function(MTLCompareFunction::Always);
+            depth.set_depth_write_enabled(false);
+            depth.set_front_face_stencil(Some(&stencil));
+            depth.set_back_face_stencil(Some(&stencil));
+            self.raw.new_depth_stencil_state(&depth)
+        };
+        let states = std::array::from_fn(|i| {
+            let mode = modes[i];
+            [make_state(mode, false), make_state(mode, true)]
+        });
+        Ok(Pipeline {
+            strip,
+            triangles,
+            states,
+        })
     }
     fn ensure_stencil(&self) {
         if self.stencil.borrow().is_some() {
@@ -409,6 +434,7 @@ impl<'a> Device<'a> {
         if let Some(encoder) = self.encoder.borrow_mut().take() {
             encoder.end_encoding();
         }
+        self.encoder_state.set(EncoderState::default());
     }
     pub fn trace_union_pipeline(&self) -> anyhow::Result<TraceUnionPipeline> {
         let cov_lib = self.compile_library(Shader::TraceCoverage)?;
@@ -615,13 +641,18 @@ impl<'a> Device<'a> {
         let material = MaterialUniforms::identity();
         let mut uniforms = [0u8; 128 + size_of::<MaterialUniforms>()];
         uniforms[128..].copy_from_slice(bytemuck::bytes_of(&material));
+        let mut bound_buf: usize = 0;
         for draw in draws {
             uniforms[..128].copy_from_slice(&draw.uniforms);
             encoder.set_vertex_bytes(0, uniforms.len() as u64, uniforms.as_ptr().cast());
             encoder.set_fragment_bytes(0, uniforms.len() as u64, uniforms.as_ptr().cast());
-            encoder.set_vertex_buffer(1, Some(&draw.vertices.raw), 0);
-            let sizes = [draw.vertices.size as u32];
-            encoder.set_vertex_bytes(2, 4, sizes.as_ptr().cast());
+            let buf_ptr = draw.vertices.raw.as_ptr() as usize;
+            if bound_buf != buf_ptr {
+                encoder.set_vertex_buffer(1, Some(&draw.vertices.raw), 0);
+                let sizes = [draw.vertices.size as u32];
+                encoder.set_vertex_bytes(2, 4, sizes.as_ptr().cast());
+                bound_buf = buf_ptr;
+            }
             encoder.draw_primitives_instanced(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -685,6 +716,7 @@ impl<'a> Device<'a> {
         } else {
             &TracePaintPass::BASE
         };
+        let mut bound_buf: usize = 0;
         for &stage in passes {
             let (_, _, reference, _, _, flags) = stage.state();
             encoder.set_depth_stencil_state(&pipeline.paint_states[&stage]);
@@ -694,9 +726,13 @@ impl<'a> Device<'a> {
                 uniforms[..128].copy_from_slice(&packed);
                 encoder.set_vertex_bytes(0, uniforms.len() as u64, uniforms.as_ptr().cast());
                 encoder.set_fragment_bytes(0, uniforms.len() as u64, uniforms.as_ptr().cast());
-                encoder.set_vertex_buffer(1, Some(&draw.vertices.raw), 0);
-                let sizes = [draw.vertices.size as u32];
-                encoder.set_vertex_bytes(2, 4, sizes.as_ptr().cast());
+                let buf_ptr = draw.vertices.raw.as_ptr() as usize;
+                if bound_buf != buf_ptr {
+                    encoder.set_vertex_buffer(1, Some(&draw.vertices.raw), 0);
+                    let sizes = [draw.vertices.size as u32];
+                    encoder.set_vertex_bytes(2, 4, sizes.as_ptr().cast());
+                    bound_buf = buf_ptr;
+                }
                 encoder.draw_primitives_instanced(
                     MTLPrimitiveType::TriangleStrip,
                     0,
@@ -753,6 +789,7 @@ impl<'a> Device<'a> {
         encoder.set_fragment_texture(0, Some(&scratch.coverage));
         encoder.set_fragment_texture(1, Some(&scratch.paint));
         encoder.draw_primitives(MTLPrimitiveType::TriangleStrip, 0, 4);
+        self.encoder_state.set(EncoderState::default());
         Ok(())
     }
     pub fn board_blit_pipeline(&self) -> anyhow::Result<BoardBlitPipeline> {
@@ -985,6 +1022,7 @@ impl<'a> Device<'a> {
         encoder.set_fragment_texture(1, Some(&overview.unwrap_or(base).texture));
         encoder.set_fragment_sampler_state(0, Some(&pipeline.sampler));
         encoder.draw_primitives(MTLPrimitiveType::TriangleStrip, 0, 4);
+        self.encoder_state.set(EncoderState::default());
         Ok(())
     }
     pub fn draw(&self, pipeline: &Pipeline, draw: Draw<'_>) -> anyhow::Result<()> {
@@ -1007,34 +1045,85 @@ impl<'a> Device<'a> {
         self.ensure_encoder()?;
         let encoder = self.encoder.borrow();
         let encoder = encoder.as_ref().context("GPU_ENCODER_MISSING")?;
-        let key = (draw.stencil, self.active.get());
-        encoder.set_render_pipeline_state(if draw.indices.is_some() {
-            &pipeline.triangles[&draw.stencil.color()]
+        let mut state = self.encoder_state.get();
+        let color_slot = usize::from(draw.stencil.color());
+        let pso = if draw.indices.is_some() {
+            &pipeline.triangles[color_slot]
         } else {
-            &pipeline.strip[&draw.stencil.color()]
-        });
-        encoder.set_depth_stencil_state(&pipeline.states[&key]);
-        encoder.set_stencil_reference_value(draw.stencil.state(self.active.get()).2);
-        encoder.set_cull_mode(MTLCullMode::None);
-        encoder.set_scissor_rect(MTLScissorRect {
-            x: left as u64,
-            y: top as u64,
-            width: (right - left) as u64,
-            height: (bottom - top) as u64,
-        });
-        let mut uniforms = draw.uniforms.to_vec();
-        uniforms.extend_from_slice(bytemuck::bytes_of(
-            &draw.material_uniforms(self.effective_opacity()),
-        ));
-        encoder.set_vertex_bytes(0, uniforms.len() as u64, uniforms.as_ptr().cast());
-        encoder.set_fragment_bytes(0, uniforms.len() as u64, uniforms.as_ptr().cast());
-        encoder.set_vertex_buffer(1, Some(&draw.vertices.raw), 0);
-        let sizes = [draw.vertices.size as u32];
-        encoder.set_vertex_bytes(2, 4, sizes.as_ptr().cast());
-        if let Some(atlas) = draw.atlas {
-            encoder.set_fragment_texture(0, Some(&atlas.texture));
-            encoder.set_fragment_sampler_state(0, Some(&atlas.sampler));
+            &pipeline.strip[color_slot]
+        };
+        let pso_ptr = pso.as_ptr() as usize;
+        if state.pipeline_ptr != pso_ptr {
+            encoder.set_render_pipeline_state(pso);
+            state.pipeline_ptr = pso_ptr;
         }
+        let active = self.active.get();
+        let dss = &pipeline.states[stencil_mode_index(draw.stencil)][usize::from(active)];
+        let dss_ptr = dss.as_ptr() as usize;
+        if state.depth_stencil_ptr != dss_ptr {
+            encoder.set_depth_stencil_state(dss);
+            state.depth_stencil_ptr = dss_ptr;
+        }
+        let stencil_ref = draw.stencil.state(active).2;
+        if state.stencil_ref != Some(stencil_ref) {
+            encoder.set_stencil_reference_value(stencil_ref);
+            state.stencil_ref = Some(stencil_ref);
+        }
+        if !state.cull_set {
+            encoder.set_cull_mode(MTLCullMode::None);
+            state.cull_set = true;
+        }
+        let scissor = [
+            left as u64,
+            top as u64,
+            (right - left) as u64,
+            (bottom - top) as u64,
+        ];
+        if state.scissor != Some(scissor) {
+            encoder.set_scissor_rect(MTLScissorRect {
+                x: scissor[0],
+                y: scissor[1],
+                width: scissor[2],
+                height: scissor[3],
+            });
+            state.scissor = Some(scissor);
+        }
+        let material = draw.material_uniforms(self.effective_opacity());
+        let mat_bytes = bytemuck::bytes_of(&material);
+        let total_len = draw.uniforms.len() + mat_bytes.len();
+        const STACK_UNIFORM_CAP: usize = 256;
+        if total_len <= STACK_UNIFORM_CAP {
+            let mut stack = [0u8; STACK_UNIFORM_CAP];
+            stack[..draw.uniforms.len()].copy_from_slice(draw.uniforms);
+            stack[draw.uniforms.len()..total_len].copy_from_slice(mat_bytes);
+            encoder.set_vertex_bytes(0, total_len as u64, stack.as_ptr().cast());
+            encoder.set_fragment_bytes(0, total_len as u64, stack.as_ptr().cast());
+        } else {
+            let mut uniforms = Vec::with_capacity(total_len);
+            uniforms.extend_from_slice(draw.uniforms);
+            uniforms.extend_from_slice(mat_bytes);
+            encoder.set_vertex_bytes(0, total_len as u64, uniforms.as_ptr().cast());
+            encoder.set_fragment_bytes(0, total_len as u64, uniforms.as_ptr().cast());
+        }
+        let vbuf_ptr = draw.vertices.raw.as_ptr() as usize;
+        if state.vertex_buf_ptr != vbuf_ptr {
+            encoder.set_vertex_buffer(1, Some(&draw.vertices.raw), 0);
+            state.vertex_buf_ptr = vbuf_ptr;
+        }
+        let vsize = draw.vertices.size as u32;
+        if state.vertex_size != Some(vsize) {
+            encoder.set_vertex_bytes(2, 4, (&vsize as *const u32).cast());
+            state.vertex_size = Some(vsize);
+        }
+        if let Some(atlas) = draw.atlas {
+            let tex_ptr = atlas.texture.as_ptr() as usize;
+            if state.atlas_tex_ptr != tex_ptr {
+                encoder.set_fragment_texture(0, Some(&atlas.texture));
+                encoder.set_fragment_sampler_state(0, Some(&atlas.sampler));
+                state.atlas_tex_ptr = tex_ptr;
+            }
+        }
+        self.encoder_state.set(state);
         if let Some(indices) = draw.indices {
             encoder.draw_indexed_primitives(
                 MTLPrimitiveType::Triangle,
