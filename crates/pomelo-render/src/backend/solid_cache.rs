@@ -8,7 +8,10 @@ fn memory_sampler() -> &'static Mutex<sysinfo::System> {
 pub(super) fn system_memory() -> (u64, u64) {
     let mut system = memory_sampler().lock().unwrap_or_else(|p| p.into_inner());
     system.refresh_memory();
-    (system.total_memory(), system.available_memory())
+    (
+        system.total_memory(),
+        crate::preparation_memory::effective_available_memory(&system),
+    )
 }
 fn upload_headroom(total: u64, available: u64) -> usize {
     if total == 0 && available == 0 {
@@ -23,7 +26,8 @@ pub(super) fn upload_memory(
 ) -> Result<MutexGuard<'static, sysinfo::System>, pomelo_core::memory::MemoryLimit> {
     let mut system = memory_sampler().lock().unwrap_or_else(|p| p.into_inner());
     system.refresh_memory();
-    let limit = upload_headroom(system.total_memory(), system.available_memory());
+    let available = crate::preparation_memory::effective_available_memory(&system);
+    let limit = upload_headroom(system.total_memory(), available);
     if bytes > limit {
         return Err(pomelo_core::memory::MemoryLimit {
             actual: bytes,

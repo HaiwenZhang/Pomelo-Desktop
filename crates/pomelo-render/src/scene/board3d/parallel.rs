@@ -121,28 +121,28 @@ impl PreparedBoard3d {
                 .count()
                 .saturating_mul(32);
         }
-        let total: u128 = jobs.iter().map(|j| j.2 as u128).sum();
         // Keep one eighth for merge metadata and the rebuilt spatial indexes.
         let allowance = limits.max_allocation_bytes / 8 * 7;
-        let mut jobs: Vec<_> = jobs
-            .into_iter()
-            .map(|(order, layer, weight)| {
-                (
-                    order,
-                    layer,
-                    weight,
-                    (allowance as u128 * weight as u128 / total) as usize,
-                )
-            })
-            .collect();
         jobs.sort_by_key(|j| std::cmp::Reverse(j.2));
+        let worker_count = workers.min(jobs.len());
+        struct BudgetPool {
+            reserved: usize,
+            active: usize,
+        }
+        // Strictly bounds finished_bytes + sum(active_worker_grants) <= allowance while
+        // giving each active worker 1/active_slots of remaining headroom instead of 1/N_layers.
+        let pool = std::sync::Mutex::new(BudgetPool {
+            reserved: 0,
+            active: 0,
+        });
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let batches = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             let mut spawn_failed = false;
-            for _ in 0..workers.min(jobs.len()) {
+            for _ in 0..worker_count {
                 let jobs = &jobs;
+                let pool = &pool;
                 let next = &next;
                 let failed = &failed;
                 let handle = std::thread::Builder::new()
@@ -154,21 +154,40 @@ impl PreparedBoard3d {
                                 break;
                             }
                             let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(order, layer, _, bytes)) = jobs.get(i) else {
+                            let Some(&(order, layer, _)) = jobs.get(i) else {
                                 break;
+                            };
+                            let grant = {
+                                let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+                                let idle_slots = worker_count.saturating_sub(state.active).max(1);
+                                let remaining_jobs = jobs.len().saturating_sub(i).max(1);
+                                let share_div = idle_slots.min(remaining_jobs);
+                                let free = allowance.saturating_sub(state.reserved);
+                                let grant = free / share_div;
+                                state.reserved = state.reserved.saturating_add(grant);
+                                state.active += 1;
+                                grant
                             };
                             let result = Permit::acquire(cancel).and_then(|_permit| {
                                 Self::preview_partition(
                                     board,
                                     preview,
                                     SolidLimits {
-                                        max_allocation_bytes: bytes,
+                                        max_allocation_bytes: grant,
                                         ..limits
                                     },
                                     cancel,
                                     Some(layer),
                                 )
                             });
+                            let actual =
+                                result.as_ref().map_or(0, |scene| scene.allocation_bytes());
+                            {
+                                let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+                                state.reserved =
+                                    state.reserved.saturating_sub(grant).saturating_add(actual);
+                                state.active = state.active.saturating_sub(1);
+                            }
                             if result.is_err() {
                                 failed.store(true, Ordering::Relaxed);
                             }

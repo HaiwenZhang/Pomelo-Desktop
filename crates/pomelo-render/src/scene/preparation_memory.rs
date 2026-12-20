@@ -40,6 +40,22 @@ impl sealed::Sealed for crate::drills::PreparedDrills {
 }
 impl PreparedGeometry for crate::drills::PreparedDrills {}
 
+// `sysinfo 0.31` on macOS subtracts `compressor_page_count` from `free + inactive + purgeable`,
+// under-reporting available RAM by several GiB. `total - used` equals `free + inactive` (true
+// immediately reclaimable memory).
+pub(crate) fn effective_available_memory(system: &sysinfo::System) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        system
+            .available_memory()
+            .max(system.total_memory().saturating_sub(system.used_memory()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        system.available_memory()
+    }
+}
+
 // Leave half the physical memory outside this managed pool and a quarter of
 // currently available memory for untracked application/OS work. Missing resource
 // telemetry retains a bounded fallback rather than treating zero as infinite RAM.
@@ -67,7 +83,7 @@ impl PreparationMemory {
         self.budget.set_limit(adaptive_limit(
             self.budget.used(),
             self.system.total_memory(),
-            self.system.available_memory(),
+            effective_available_memory(&self.system),
         ));
         let allowance = self.budget.available();
         let error = |e: pomelo_core::memory::MemoryLimit| {
@@ -158,7 +174,7 @@ impl PreparationMemory {
         self.budget.set_limit(adaptive_limit(
             self.budget.used(),
             self.system.total_memory(),
-            self.system.available_memory(),
+            effective_available_memory(&self.system),
         ));
         self.prepare_reserved(build, allocation_bytes)
     }
@@ -214,6 +230,15 @@ mod tests {
         assert_eq!(adaptive_limit(400, 1000, 0), 400);
         assert_eq!(adaptive_limit(600, 1000, 100), 500);
         assert!(adaptive_limit(0, 0, 0) <= 2 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn effective_available_memory_is_bounded_by_total_ram() {
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
+        let avail = effective_available_memory(&system);
+        assert!(avail <= system.total_memory());
+        assert!(avail >= system.available_memory());
     }
 
     #[test]
