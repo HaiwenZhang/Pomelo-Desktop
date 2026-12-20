@@ -2,6 +2,7 @@
 pub use super::super::instances::InstanceSource;
 use super::super::{TraceFrame, board};
 use super::Rect;
+use super::color_runs::{ColorOverride, ColorOverrideKey, ColorRuns};
 use super::driver::{
     Buffer, Draw, Pipeline as GpuPipeline, StencilMode, TraceBatchDraw, TraceCompositeUniforms,
     TraceScratch, TraceUnionPipeline,
@@ -26,6 +27,7 @@ struct Chunk {
     buffer: Buffer,
     nets: NetRuns,
     ranges: PadRanges,
+    color_overrides: RefCell<Option<(ColorOverrideKey, ColorRuns)>>,
 }
 struct ChunkView<'a> {
     start: usize,
@@ -33,11 +35,13 @@ struct ChunkView<'a> {
     buffer: &'a Buffer,
     nets: &'a NetRuns,
     ranges: &'a PadRanges,
+    color_overrides: &'a RefCell<Option<(ColorOverrideKey, ColorRuns)>>,
 }
 struct IndexedBuffer {
     buffer: Buffer,
     nets: NetRuns,
     ranges: PadRanges,
+    color_overrides: RefCell<Option<(ColorOverrideKey, ColorRuns)>>,
 }
 pub(crate) struct UploadedTracks<S: InstanceSource = PreparedTracks> {
     pub source: Arc<S>,
@@ -120,6 +124,7 @@ impl<S: InstanceSource> UploadedTracks<S> {
                 buffer: &chunk.buffer,
                 nets: &chunk.nets,
                 ranges: &chunk.ranges,
+                color_overrides: &chunk.color_overrides,
             })
             .chain(self.spatial.iter().flat_map(|cache| {
                 cache.slots.iter().filter_map(|slot| {
@@ -129,6 +134,7 @@ impl<S: InstanceSource> UploadedTracks<S> {
                         buffer: &payload.buffer,
                         nets: &payload.nets,
                         ranges: &payload.ranges,
+                        color_overrides: &payload.color_overrides,
                     })
                 })
             }))
@@ -180,6 +186,7 @@ impl<S: InstanceSource> UploadedTracks<S> {
                     buffer,
                     nets,
                     ranges,
+                    color_overrides: RefCell::new(None),
                 });
                 *budget -= data.len();
                 bytes += data.len() as u64;
@@ -209,6 +216,7 @@ impl<S: InstanceSource> UploadedTracks<S> {
                 buffer,
                 nets,
                 ranges,
+                color_overrides: RefCell::new(None),
             });
             self.uploaded += count;
         }
@@ -268,6 +276,10 @@ pub(crate) struct Pipeline {
     atlas: Option<std::collections::BTreeMap<u16, super::driver::Atlas>>,
 }
 impl Pipeline {
+    #[cfg(test)]
+    pub(crate) fn has_scratch(&self) -> bool {
+        self.scratch.borrow().is_some()
+    }
     pub fn new(device: &Device<'_>) -> anyhow::Result<Self> {
         Ok(Self {
             pipeline: device.pipeline(super::Shader::Trace)?,
@@ -444,6 +456,8 @@ impl Pipeline {
         ];
         let mut has_priority = false;
         let mut multi_color = false;
+        let mut all_opaque = true;
+        let mut total_union_instances = 0u64;
         let mut first_color: Option<[f32; 4]> = None;
         let mut draws = 0;
         #[cfg(not(test))]
@@ -483,7 +497,184 @@ impl Pipeline {
                 if start >= end {
                     continue;
                 }
+                let use_color_runs = !legacy
+                    && frame.pass == board::OverlayPass::Base
+                    && !S::MSDF
+                    && !batch.outline
+                    && !matches!(
+                        scope,
+                        board::TraceScope::Pads(_, _) | board::TraceScope::Labels(_, _, _)
+                    )
+                    && frame.highlighted_related_objects.is_none()
+                    && frame.highlighted_object.is_none()
+                    && frame.hovered_object.is_none()
+                    && frame
+                        .highlighted_objects
+                        .as_ref()
+                        .is_none_or(|(ids, _)| ids.is_empty())
+                    && frame.highlighted_net.is_none()
+                    && frame.highlighted_trace.is_none()
+                    && frame.has_color_overrides();
                 let mut draw_range = |range: std::ops::Range<usize>| -> anyhow::Result<()> {
+                    let mut emit_span = |span_start: usize,
+                                         span_end: usize,
+                                         color: Option<[f32; 4]>,
+                                         priority: bool,
+                                         page: u16|
+                     -> anyhow::Result<()> {
+                        if frame.pass != board::OverlayPass::Base && color.is_none() {
+                            return Ok(());
+                        }
+                        uniforms.color = color.unwrap_or(base_color);
+                        if frame.pass == board::OverlayPass::Base && uniforms.color[3] <= 0.0 {
+                            return Ok(());
+                        }
+                        // Copper boundaries stay white for selection and hover alike.
+                        uniforms.view[3] = if frame.pass != board::OverlayPass::Base
+                            && color.is_some()
+                            && matches!(
+                                cache.source.selected_object(span_start),
+                                pomelo_core::selection::SelectedObject::Zone(_)
+                            ) {
+                            board::OverlayPass::Selection as u8 as f32
+                        } else {
+                            frame.pass as u8 as f32
+                        };
+                        // Network colors are computed per instance; object overrides still win.
+                        uniforms.view[2] = if S::MSDF {
+                            frame.opacity
+                        } else {
+                            f32::from(u8::from(
+                                frame.color_mode == pomelo_core::display::ColorMode::Net
+                                    && !batch.outline
+                                    && !S::COMPACT_TEXT
+                                    && color.is_none(),
+                            ))
+                        };
+                        uniforms.batch[2] = if color.is_some() { 0 } else { selection_kind };
+                        uniforms.batch[0] = (span_start - chunk.start) as u32;
+                        uniforms.batch[3] = base_batch_flags | if priority { 16 } else { 0 };
+                        if use_union {
+                            if uniforms.color[3] < 0.999 {
+                                all_opaque = false;
+                            }
+                            if priority || uniforms.batch[2] != 0 {
+                                has_priority = true;
+                                multi_color = true;
+                            }
+                            if uniforms.view[2] != 0.0 {
+                                multi_color = true;
+                            }
+                            match first_color {
+                                None => first_color = Some(uniforms.color),
+                                Some(first) if first != uniforms.color => multi_color = true,
+                                _ => {}
+                            }
+                            let mut packed = [0u8; 128];
+                            packed.copy_from_slice(bytemuck::bytes_of(&uniforms));
+                            let instances = (span_end - span_start) as u32;
+                            total_union_instances += u64::from(instances);
+                            union_draws.push(TraceBatchDraw {
+                                uniforms: packed,
+                                vertices: chunk.buffer,
+                                instances,
+                            });
+                            let span_len = span_end - span_start;
+                            if span_len <= 16 {
+                                for idx in span_start..span_end {
+                                    if let Some(b) = cache.source.bounds(idx) {
+                                        union_bounds[0] = union_bounds[0].min(b.min.x);
+                                        union_bounds[1] = union_bounds[1].min(b.min.y);
+                                        union_bounds[2] = union_bounds[2].max(b.max.x);
+                                        union_bounds[3] = union_bounds[3].max(b.max.y);
+                                    } else {
+                                        union_bounds = [
+                                            f64::NEG_INFINITY,
+                                            f64::NEG_INFINITY,
+                                            f64::INFINITY,
+                                            f64::INFINITY,
+                                        ];
+                                    }
+                                }
+                            } else {
+                                let b = chunk.ranges.range_bounds(
+                                    (span_start - chunk.start)..(span_end - chunk.start),
+                                );
+                                union_bounds[0] = union_bounds[0].min(b[0]);
+                                union_bounds[1] = union_bounds[1].min(b[1]);
+                                union_bounds[2] = union_bounds[2].max(b[2]);
+                                union_bounds[3] = union_bounds[3].max(b[3]);
+                            }
+                            draws += 1;
+                            return Ok(());
+                        }
+                        context.device.draw(
+                            &self.pipeline,
+                            Draw {
+                                pattern_mask: frame
+                                    .pattern
+                                    .map_or([0xffff; 16], |pattern| pattern.rows()),
+                                pixel_filter: [0.0; 2],
+                                brightness: frame.brightness,
+                                uniforms: bytemuck::bytes_of(&uniforms),
+                                vertices: chunk.buffer,
+                                indices: None,
+                                start: 0,
+                                count: 4,
+                                instances: (span_end - span_start) as u32,
+                                rect,
+                                stencil: StencilMode::Inherited,
+                                atlas: self
+                                    .atlas
+                                    .as_ref()
+                                    .map(|atlas| atlas.get(&page).context("GPU_MSDF_PAGE_MISSING"))
+                                    .transpose()?,
+                            },
+                        )?;
+                        draws += 1;
+                        Ok(())
+                    };
+                    if use_color_runs {
+                        {
+                            let mut slot = chunk.color_overrides.borrow_mut();
+                            if slot.as_ref().is_none_or(|(key, _)| {
+                                !key.matches(&frame.net_colors, &frame.object_colors)
+                            }) {
+                                let display = frame.net_colors.as_deref();
+                                let obj_colors = frame.object_colors.as_deref();
+                                let runs = ColorRuns::build(chunk.count, |local| {
+                                    let idx = chunk.start + local;
+                                    ColorOverride::resolve(
+                                        display,
+                                        obj_colors,
+                                        cache.source.selected_object(idx),
+                                        pomelo_core::model::NetId(
+                                            cache.source.selection_ids(idx)[3],
+                                        ),
+                                    )
+                                })?;
+                                *slot = Some((
+                                    ColorOverrideKey::new(&frame.net_colors, &frame.object_colors),
+                                    runs,
+                                ));
+                            }
+                        }
+                        let slot = chunk.color_overrides.borrow();
+                        let (_, runs) = slot.as_ref().context("GPU_TRACE_COLOR_RUNS_MISSING")?;
+                        let local = (range.start - chunk.start)..(range.end - chunk.start);
+                        return runs.visit(local, |sub, ov| {
+                            if ov == ColorOverride::Hidden {
+                                return Ok(());
+                            }
+                            emit_span(
+                                sub.start + chunk.start,
+                                sub.end + chunk.start,
+                                ov.rgba(frame.opacity),
+                                false,
+                                0,
+                            )
+                        });
+                    }
                     let mut cursor = range.start;
                     let end = range.end;
                     while cursor < end {
@@ -569,111 +760,7 @@ impl Pipeline {
                         if !accept {
                             continue;
                         }
-                        if frame.pass != board::OverlayPass::Base && color.is_none() {
-                            continue;
-                        }
-                        uniforms.color = color.unwrap_or(base_color);
-                        // Copper boundaries stay white for selection and hover alike.
-                        uniforms.view[3] = if frame.pass != board::OverlayPass::Base
-                            && color.is_some()
-                            && matches!(
-                                cache.source.selected_object(span_start),
-                                pomelo_core::selection::SelectedObject::Zone(_)
-                            ) {
-                            board::OverlayPass::Selection as u8 as f32
-                        } else {
-                            frame.pass as u8 as f32
-                        };
-                        // Network colors are computed per instance; object overrides still win.
-                        uniforms.view[2] = if S::MSDF {
-                            frame.opacity
-                        } else {
-                            f32::from(u8::from(
-                                frame.color_mode == pomelo_core::display::ColorMode::Net
-                                    && !batch.outline
-                                    && !S::COMPACT_TEXT
-                                    && color.is_none(),
-                            ))
-                        };
-                        uniforms.batch[2] = if color.is_some() { 0 } else { selection_kind };
-                        uniforms.batch[0] = (span_start - chunk.start) as u32;
-                        uniforms.batch[3] = base_batch_flags | if priority { 16 } else { 0 };
-                        if use_union {
-                            if frame.pass == board::OverlayPass::Base && uniforms.color[3] <= 0.0 {
-                                continue;
-                            }
-                            if priority || uniforms.batch[2] != 0 {
-                                has_priority = true;
-                                multi_color = true;
-                            }
-                            if uniforms.view[2] != 0.0 {
-                                multi_color = true;
-                            }
-                            match first_color {
-                                None => first_color = Some(uniforms.color),
-                                Some(first) if first != uniforms.color => multi_color = true,
-                                _ => {}
-                            }
-                            let mut packed = [0u8; 128];
-                            packed.copy_from_slice(bytemuck::bytes_of(&uniforms));
-                            union_draws.push(TraceBatchDraw {
-                                uniforms: packed,
-                                vertices: chunk.buffer,
-                                instances: (cursor - span_start) as u32,
-                            });
-                            let span_len = cursor - span_start;
-                            if span_len <= 16 {
-                                for idx in span_start..cursor {
-                                    if let Some(b) = cache.source.bounds(idx) {
-                                        union_bounds[0] = union_bounds[0].min(b.min.x);
-                                        union_bounds[1] = union_bounds[1].min(b.min.y);
-                                        union_bounds[2] = union_bounds[2].max(b.max.x);
-                                        union_bounds[3] = union_bounds[3].max(b.max.y);
-                                    } else {
-                                        union_bounds = [
-                                            f64::NEG_INFINITY,
-                                            f64::NEG_INFINITY,
-                                            f64::INFINITY,
-                                            f64::INFINITY,
-                                        ];
-                                    }
-                                }
-                            } else {
-                                let b = chunk.ranges.range_bounds(
-                                    (span_start - chunk.start)..(cursor - chunk.start),
-                                );
-                                union_bounds[0] = union_bounds[0].min(b[0]);
-                                union_bounds[1] = union_bounds[1].min(b[1]);
-                                union_bounds[2] = union_bounds[2].max(b[2]);
-                                union_bounds[3] = union_bounds[3].max(b[3]);
-                            }
-                            draws += 1;
-                            continue;
-                        }
-                        context.device.draw(
-                            &self.pipeline,
-                            Draw {
-                                pattern_mask: frame
-                                    .pattern
-                                    .map_or([0xffff; 16], |pattern| pattern.rows()),
-                                pixel_filter: [0.0; 2],
-                                brightness: frame.brightness,
-                                uniforms: bytemuck::bytes_of(&uniforms),
-                                vertices: chunk.buffer,
-                                indices: None,
-                                start: 0,
-                                count: 4,
-                                instances: (cursor - span_start) as u32,
-                                rect,
-                                stencil: StencilMode::Inherited,
-                                atlas: self
-                                    .atlas
-                                    .as_ref()
-                                    .map(|atlas| atlas.get(&page).context("GPU_MSDF_PAGE_MISSING"))
-                                    .transpose()?,
-                            },
-                        )?;
-                        draws += 1;
+                        emit_span(span_start, cursor, color, priority, page)?;
                     }
                     Ok(())
                 };
@@ -725,6 +812,37 @@ impl Pipeline {
             }
         }
         if use_union && !union_draws.is_empty() {
+            // Opaque filled base layers (and single-segment layers) cannot double-darken at
+            // round-cap joints and do not need morphological outline extraction. Draw them
+            // directly in the active render pass to avoid offscreen scratch passes and TBDR
+            // tile-memory flushes.
+            let bypass_union = frame.pass == board::OverlayPass::Base
+                && frame.filled
+                && ((all_opaque && !has_priority && context.device.effective_opacity() >= 0.999)
+                    || total_union_instances <= 1);
+            if bypass_union {
+                let pattern_mask = frame.pattern.map_or([0xffff; 16], |pattern| pattern.rows());
+                for draw in &union_draws {
+                    context.device.draw(
+                        &self.pipeline,
+                        Draw {
+                            pattern_mask,
+                            pixel_filter: [0.0; 2],
+                            brightness: frame.brightness,
+                            uniforms: &draw.uniforms,
+                            vertices: draw.vertices,
+                            indices: None,
+                            start: 0,
+                            count: 4,
+                            instances: draw.instances,
+                            rect,
+                            stencil: StencilMode::Inherited,
+                            atlas: None,
+                        },
+                    )?;
+                }
+                return Ok(draws);
+            }
             let union_rect = if union_bounds.into_iter().all(f64::is_finite)
                 && union_bounds[0] <= union_bounds[2]
                 && union_bounds[1] <= union_bounds[3]

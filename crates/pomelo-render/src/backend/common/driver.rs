@@ -175,3 +175,111 @@ impl<B, A> Draw<'_, B, A> {
         }
     }
 }
+
+/// Coarse 16x16 screen-space tile mask tracking which regions of the active stencil
+/// attachment may contain non-zero values since the last full stencil clear.
+/// Disjoint holed copper zones can skip redundant `StencilMode::Clear` quad draws.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StencilDirtyGrid {
+    rows: [u16; 16],
+}
+
+impl Default for StencilDirtyGrid {
+    fn default() -> Self {
+        Self::all_dirty()
+    }
+}
+
+impl StencilDirtyGrid {
+    pub const fn clean() -> Self {
+        Self { rows: [0; 16] }
+    }
+
+    pub const fn all_dirty() -> Self {
+        Self {
+            rows: [u16::MAX; 16],
+        }
+    }
+
+    /// Returns `true` if any coarse tile overlapping `rect` may contain non-zero stencil
+    /// bits, and marks all overlapping coarse tiles as dirty for subsequent draws.
+    pub fn check_and_mark(&mut self, rect: Rect, viewport: [f32; 2]) -> bool {
+        let w = viewport[0];
+        let h = viewport[1];
+        if !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            self.rows = [u16::MAX; 16];
+            return true;
+        }
+        let tile = |coord: i32, extent: f32| -> usize {
+            let scaled = (coord.max(0) as f32 / extent * 16.0).floor();
+            (scaled as isize).clamp(0, 15) as usize
+        };
+        let x0 = tile(rect.left, w);
+        let x1 = tile(rect.right.saturating_sub(1), w);
+        let y0 = tile(rect.top, h);
+        let y1 = tile(rect.bottom.saturating_sub(1), h);
+        let width = x1 - x0 + 1;
+        let mask = (((1u32 << width) - 1) << x0) as u16;
+        let mut dirty = false;
+        for row in &mut self.rows[y0..=y1] {
+            if (*row & mask) != 0 {
+                dirty = true;
+            }
+            *row |= mask;
+        }
+        dirty
+    }
+}
+
+#[cfg(test)]
+mod stencil_grid_tests {
+    use super::*;
+
+    #[test]
+    fn disjoint_rects_skip_clear_while_overlapping_rects_require_clear() {
+        let mut grid = StencilDirtyGrid::clean();
+        let vp = [1600.0, 1600.0];
+        let a = Rect {
+            left: 10,
+            top: 10,
+            right: 80,
+            bottom: 80,
+        };
+        let b = Rect {
+            left: 500,
+            top: 500,
+            right: 580,
+            bottom: 580,
+        };
+        let c = Rect {
+            left: 50,
+            top: 50,
+            right: 120,
+            bottom: 120,
+        };
+        assert!(!grid.check_and_mark(a, vp));
+        assert!(!grid.check_and_mark(b, vp));
+        assert!(grid.check_and_mark(c, vp));
+        assert!(grid.check_and_mark(b, vp));
+    }
+
+    #[test]
+    fn all_dirty_always_requires_clear() {
+        let mut grid = StencilDirtyGrid::all_dirty();
+        assert!(grid.check_and_mark(
+            Rect {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+            [128.0, 128.0],
+        ));
+    }
+}

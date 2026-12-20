@@ -89,11 +89,17 @@ impl BoardViewport {
                 .labels
                 .frame()
                 .is_none_or(|source| source.instances.is_empty() || label_stats.visible_ready);
-        let ready =
-            gpu_ready && !self.curve_fill.pending && !self.labels.pending && !self.labels.failed;
+        let cache_stats = self.telemetry.cache.snapshot();
+        let ready = gpu_ready
+            && !cache_stats.refining
+            && !self.curve_fill.pending
+            && !self.labels.pending
+            && !self.labels.failed;
         if failure.is_none()
             && !self.curve_fill.failed
-            && (!gpu_ready || status.as_ref().is_some_and(|status| status.encoded == 0))
+            && (!gpu_ready
+                || cache_stats.refining
+                || status.as_ref().is_some_and(|status| status.encoded == 0))
         {
             window.request_animation_frame();
         }

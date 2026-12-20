@@ -1011,3 +1011,595 @@ fn metal_lazy_layer_copper_residency_uploads_visible_layers_and_evicts_lru_hidde
     assert!(uploaded.is_uploaded_for_layers(Some(&layer0)));
     assert!(!uploaded.is_uploaded_for_layers(Some(&layer1)));
 }
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_diagonal_obb_trace_renders_smooth_and_culls_offscreen_diagonals() {
+    // 1) 45-degree diagonal trace spanning beyond viewport (tests Liang-Barsky OBB clip).
+    // 2) Offscreen diagonal trace in top-left corner whose AABB overlaps viewport, but trace itself misses.
+    let segments = [
+        make_segment(1, 1, [-20.0, -20.0], [20.0, 20.0], 1.6),
+        make_segment(2, 2, [-12.0, 4.0], [-4.0, 12.0], 1.0),
+    ];
+    let frame = synthetic_trace_frame(&segments, [1.0, 0.0, 0.0, 1.0], 1.0);
+    let pixels = render_trace_frame(&frame);
+    // Center (0, 0) lies directly on the diagonal trace.
+    assert!(
+        near_rgb(sample(&pixels, 64, 64), [255, 0, 0]),
+        "diagonal center must be solid red: {:?}",
+        sample(&pixels, 64, 64)
+    );
+    // Point (2, 2) -> screen (84, 44) lies on y = x diagonal.
+    assert!(
+        near_rgb(sample(&pixels, 84, 44), [255, 0, 0]),
+        "diagonal upper-right point must be solid red: {:?}",
+        sample(&pixels, 84, 44)
+    );
+    // Point (-4, 4) -> screen (24, 24) is far off the diagonal (empty AABB corner).
+    assert_eq!(
+        sample(&pixels, 24, 24),
+        [0, 0, 0, 255],
+        "off-diagonal AABB corner must stay background"
+    );
+    // Top-left corner (-6.0, 6.0) -> screen (4, 4) is inside segment 2's AABB [-12,-4]x[4,12],
+    // but well off segment 2's line (y - x = 16 vs 12, distance = 2*sqrt(2) mm).
+    assert_eq!(
+        sample(&pixels, 4, 4),
+        [0, 0, 0, 255],
+        "culled offscreen diagonal must not bleed into viewport"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_opaque_trace_bypasses_union_scratch_and_preserves_color_and_joints() {
+    use crate::backend::{NativeGpuRenderer, TraceRenderer, TraceTelemetry};
+    use std::sync::Arc;
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let command = queue.new_command_buffer();
+    let color = target(&raw);
+    clear_rgba(command, &color, [0.0, 0.0, 0.0, 1.0]);
+    let paint = gpui::MetalPaintContext {
+        target: gpu_target(1.0),
+        device: &raw,
+        command_buffer: command,
+        color_target: &color,
+        color_format: MTLPixelFormat::RGBA8Unorm,
+    };
+    let context = NativeGpuContext {
+        device: Device::new(&paint),
+        viewport: [SIDE as f32; 2],
+        bounds: paint.target.bounds,
+        content_mask: gpui::ContentMask {
+            bounds: paint.target.clip,
+        },
+    };
+    let segments = [
+        make_segment(1, 1, [-4.0, 0.0], [0.0, 0.0], 2.0),
+        make_segment(2, 1, [0.0, 0.0], [4.0, 0.0], 2.0),
+    ];
+    let frame = synthetic_trace_frame(&segments, [1.0, 0.0, 0.0, 1.0], 1.0);
+    let mut renderer = TraceRenderer::new(Arc::new(TraceTelemetry::default()));
+    renderer.draw(&context, &frame).unwrap();
+    assert!(
+        !renderer.has_union_scratch(),
+        "opaque filled base traces should bypass TraceUnion scratch passes"
+    );
+    context.device.finish();
+    let pixels = pixels(command, &color);
+    assert!(near_rgb(sample(&pixels, 40, 64), [255, 0, 0]));
+    assert!(near_rgb(sample(&pixels, 64, 64), [255, 0, 0]));
+    assert!(near_rgb(sample(&pixels, 88, 64), [255, 0, 0]));
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_copper_disjoint_holed_zones_and_subpixel_voids_match_exact_pixels() {
+    use crate::backend::common::copper::{CopperDrawOptions, Pipeline, UploadedCopper};
+    use pomelo_core::{
+        copper::{CopperMesh, MeshLimits},
+        interaction::Camera,
+        model::{LayerId, NetId, ObjectId, Point, Zone, ZoneKind},
+        task::CancellationToken,
+    };
+    use std::sync::Arc;
+
+    let cancel = CancellationToken::default();
+    let rect_ring = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        vec![
+            Point::new(x0, y0),
+            Point::new(x1, y0),
+            Point::new(x1, y1),
+            Point::new(x0, y1),
+        ]
+    };
+    // Zone 1 (left) with visible 1.6mm hole -> 16px at 10 px/mm.
+    let z1 = Zone {
+        id: ObjectId(1),
+        layer: LayerId(1),
+        net: NetId(1),
+        kind: ZoneKind::Dynamic,
+        paths: vec![],
+        mesh: CopperMesh::build(
+            &[
+                rect_ring(-5.5, -2.5, -1.5, 2.5),
+                rect_ring(-4.3, -0.8, -2.7, 0.8),
+            ],
+            &[],
+            &MeshLimits::default(),
+            &cancel,
+        )
+        .unwrap(),
+    };
+    // Zone 2 (right, disjoint from Zone 1) with visible 1.6mm hole -> skips StencilMode::Clear!
+    let z2 = Zone {
+        id: ObjectId(2),
+        layer: LayerId(1),
+        net: NetId(1),
+        kind: ZoneKind::Dynamic,
+        paths: vec![],
+        mesh: CopperMesh::build(
+            &[
+                rect_ring(1.5, -2.5, 5.5, 2.5),
+                rect_ring(2.7, -0.8, 4.3, 0.8),
+            ],
+            &[],
+            &MeshLimits::default(),
+            &cancel,
+        )
+        .unwrap(),
+    };
+    // Zone 3 (bottom, disjoint) with a tiny 0.02mm sub-pixel hole (0.2px at 10 px/mm -> auto-culled to DirectRun).
+    let z3 = Zone {
+        id: ObjectId(3),
+        layer: LayerId(1),
+        net: NetId(1),
+        kind: ZoneKind::Dynamic,
+        paths: vec![],
+        mesh: CopperMesh::build(
+            &[
+                rect_ring(-2.0, -5.5, 2.0, -3.5),
+                rect_ring(-0.01, -4.51, 0.01, -4.49),
+            ],
+            &[],
+            &MeshLimits::default(),
+            &cancel,
+        )
+        .unwrap(),
+    };
+    let prepared = Arc::new(
+        crate::copper::PreparedCopper::build(&[z1, z2, z3], Default::default(), &cancel).unwrap(),
+    );
+
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let command = queue.new_command_buffer();
+    let color = target(&raw);
+    clear_rgba(command, &color, [0.0, 0.0, 0.0, 1.0]);
+    let paint = gpui::MetalPaintContext {
+        target: gpu_target(1.0),
+        device: &raw,
+        command_buffer: command,
+        color_target: &color,
+        color_format: MTLPixelFormat::RGBA8Unorm,
+    };
+    let context = NativeGpuContext {
+        device: Device::new(&paint),
+        viewport: [SIDE as f32; 2],
+        bounds: paint.target.bounds,
+        content_mask: gpui::ContentMask {
+            bounds: paint.target.clip,
+        },
+    };
+    let mut uploaded = UploadedCopper::new(prepared, &context.device).unwrap();
+    uploaded.upload_next(&context).unwrap();
+    let mut frame = synthetic_trace_frame(&[], [1.0, 0.0, 0.0, 1.0], 1.0);
+    frame.camera = Some(Camera {
+        center: Point::default(),
+        pixels_per_mm: 10.0,
+        flipped: false,
+    });
+    let mut pipeline = Pipeline::new(&context.device).unwrap();
+    let (draws, zones) = pipeline
+        .draw(
+            &context,
+            &frame,
+            &uploaded,
+            CopperDrawOptions {
+                opacity: 1.0,
+                layer: Some(LayerId(1)),
+                visible: None,
+                annotations: None,
+                annotation_owners: None,
+                overrides: None,
+                static_shapes_fill_solid: true,
+            },
+        )
+        .unwrap();
+    context.device.finish();
+    let pixels = pixels(command, &color);
+    assert_eq!(zones, 3);
+    // Disjoint z1 & z2 both skip StencilMode::Clear (3 draws each: Exterior+Holes+Shade),
+    // and z3 with 0.2px hole promotes to DirectRun (1 draw) => 7 draws total instead of 12!
+    assert_eq!(
+        draws, 7,
+        "expected clear elision + sub-pixel void promotion"
+    );
+    // Zone 1 body (x=-5.0 -> 14, y=0 -> 64) is red; hole center (x=-3.5 -> 29, y=0 -> 64) is black.
+    assert!(near_rgb(sample(&pixels, 14, 64), [255, 0, 0]));
+    assert_eq!(sample(&pixels, 29, 64), [0, 0, 0, 255]);
+    // Zone 2 body (x=5.0 -> 114, y=0 -> 64) is red; hole center (x=3.5 -> 99, y=0 -> 64) is black.
+    assert!(near_rgb(sample(&pixels, 114, 64), [255, 0, 0]));
+    assert_eq!(sample(&pixels, 99, 64), [0, 0, 0, 255]);
+    // Zone 3 body (x=0 -> 64, y=-4.5 -> 109) is solid red.
+    assert!(near_rgb(sample(&pixels, 64, 109), [255, 0, 0]));
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_color_runs_cache_handles_custom_net_colors_and_hidden_nets() {
+    use pomelo_core::{
+        appearance::{ColorTarget, RgbColor, net::NetColorKind},
+        display::BoardDisplay,
+        model::NetId,
+    };
+    use std::sync::Arc;
+
+    let segments = [
+        make_segment(1, 1, [-5.0, 2.0], [5.0, 2.0], 1.5),
+        make_segment(2, 2, [-5.0, 0.0], [5.0, 0.0], 1.5),
+        make_segment(3, 3, [-5.0, -2.0], [5.0, -2.0], 1.5),
+    ];
+    let mut display = BoardDisplay::default();
+    display.appearance.set_color(
+        ColorTarget::Net(NetId(1), NetColorKind::All),
+        Some(RgbColor([0, 255, 0])),
+    );
+    display.hidden_nets.insert(NetId(2));
+
+    let mut frame = synthetic_trace_frame(&segments, [0.0, 0.0, 1.0, 1.0], 1.0);
+    frame.net_colors = Some(Arc::new(display));
+    let pixels = render_trace_frame(&frame);
+
+    // Net 1 (y=+2.0 -> screen y=44): custom green.
+    assert!(near_rgb(sample(&pixels, 64, 44), [0, 255, 0]));
+    // Net 2 (y=0.0 -> screen y=64): hidden -> background black.
+    assert_eq!(sample(&pixels, 64, 64), [0, 0, 0, 255]);
+    // Net 3 (y=-2.0 -> screen y=84): default layer blue.
+    assert!(near_rgb(sample(&pixels, 64, 84), [0, 0, 255]));
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_board_cache_prefix_checkpoint_reuses_lower_layers_pixel_exact() {
+    use pomelo_core::{
+        display::BoardDisplay,
+        interaction::Camera,
+        model::{LayerId, Point},
+    };
+    use std::sync::Arc;
+
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let mut seg_l1 = make_segment(1, 1, [-4.0, 2.0], [4.0, 2.0], 1.6);
+    seg_l1.layer = LayerId(1);
+    let mut seg_l2 = make_segment(2, 2, [-4.0, -2.0], [4.0, -2.0], 1.6);
+    seg_l2.layer = LayerId(2);
+    let camera = Camera {
+        center: Point::default(),
+        pixels_per_mm: 10.0,
+        flipped: false,
+    };
+
+    let mut frame = synthetic_board_frame(&[seg_l1, seg_l2], camera, false);
+    frame.layer_order = Arc::new(vec![LayerId(1), LayerId(2)]);
+    frame.traces.colors = Arc::new(BTreeMap::from([
+        (LayerId(1), [1.0, 0.0, 0.0, 1.0]),
+        (LayerId(2), [0.0, 0.0, 1.0, 1.0]),
+    ]));
+    let mut display = BoardDisplay {
+        active_layer: Some(LayerId(2)),
+        global_opacity: 1.0,
+        ..BoardDisplay::default()
+    };
+    display.shadow.enabled = true;
+    display.shadow.brightness = 0.5;
+    display.shadow.dim_active = false;
+    frame.display = Arc::new(display.clone());
+
+    let mut renderer = make_board_renderer();
+    let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    let full_after_first = renderer.cache_statistics().full_renders;
+    assert_eq!(full_after_first, 1);
+
+    // Toggle `shadow.dim_active` (only affects Layer 2, which is after the checkpoint split!).
+    display.shadow.dim_active = true;
+    frame.display = Arc::new(display);
+    let checkpoint_pixels = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    let stats = renderer.cache_statistics();
+    assert_eq!(
+        stats.prefix_hits, 1,
+        "toggling active-layer dim must hit prefix checkpoint: {stats:?}"
+    );
+    assert_eq!(stats.full_renders, full_after_first);
+
+    // Verify bit-for-bit pixel equality with a fresh full render.
+    let mut fresh = make_board_renderer();
+    let expected = draw_board_frame(&raw, &queue, &mut fresh, &frame);
+    assert_eq!(
+        checkpoint_pixels, expected,
+        "prefix checkpoint redraw must be bit-for-bit identical to full render"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_board_cache_progressive_refinement_cancels_and_completes_pixel_exact() {
+    use pomelo_core::{
+        interaction::Camera,
+        model::{LayerId, Point},
+    };
+    use std::{sync::Arc, time::Duration};
+
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let mut seg_l1 = make_segment(1, 1, [-4.0, 1.5], [4.0, 1.5], 1.4);
+    seg_l1.layer = LayerId(1);
+    let mut seg_l2 = make_segment(2, 2, [-4.0, -1.5], [4.0, -1.5], 1.4);
+    seg_l2.layer = LayerId(2);
+    let cam1 = Camera {
+        center: Point::default(),
+        pixels_per_mm: 10.0,
+        flipped: false,
+    };
+    let cam2 = Camera {
+        center: Point::new(0.5, 0.0),
+        pixels_per_mm: 18.0,
+        flipped: false,
+    };
+    let cam3 = Camera {
+        center: Point::new(-0.5, 0.0),
+        pixels_per_mm: 16.0,
+        flipped: false,
+    };
+
+    let mut frame = synthetic_board_frame(&[seg_l1, seg_l2], cam1, false);
+    frame.layer_order = Arc::new(vec![LayerId(1), LayerId(2)]);
+    frame.traces.colors = Arc::new(BTreeMap::from([
+        (LayerId(1), [1.0, 0.0, 0.0, 1.0]),
+        (LayerId(2), [0.0, 1.0, 0.0, 1.0]),
+    ]));
+
+    let mut renderer = make_board_renderer();
+    // Initial base render completes in 1 frame (no prior fallback yet).
+    let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    assert!(!renderer.cache_statistics().refining);
+
+    // Force 0-ns slice budget so settled zoom slices across frames.
+    renderer.set_progressive_budget(Duration::ZERO);
+    frame.traces.camera = Some(cam2);
+    frame.navigating = false;
+    let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    let mid = renderer.cache_statistics();
+    assert!(
+        mid.refining && mid.progressive_slices >= 1,
+        "zero slice budget must pause progressive refinement mid-way: {mid:?}"
+    );
+
+    // New camera input arrives mid-refinement -> must immediately cancel stale pending work.
+    frame.traces.camera = Some(cam3);
+    let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    let after_cancel = renderer.cache_statistics();
+    assert_eq!(
+        after_cancel.progressive_cancels, 1,
+        "camera change mid-refinement must cancel stale render: {after_cancel:?}"
+    );
+
+    // Continue pumping frames until progressive refinement finishes.
+    let mut final_pixels = Vec::new();
+    for _ in 0..64 {
+        final_pixels = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+        if !renderer.cache_statistics().refining {
+            break;
+        }
+    }
+    assert!(
+        !renderer.cache_statistics().refining,
+        "progressive refinement must finish"
+    );
+
+    let mut fresh = make_board_renderer();
+    let expected = draw_board_frame(&raw, &queue, &mut fresh, &frame);
+    assert_eq!(
+        final_pixels, expected,
+        "completed progressive refinement must match full render pixel-for-pixel"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic large-board 2D acceleration benchmark"]
+fn metal_large_board_2d_acceleration_benchmark() {
+    use pomelo_core::{
+        appearance::{ColorTarget, RgbColor, net::NetColorKind},
+        copper::{CopperMesh, MeshLimits},
+        display::BoardDisplay,
+        interaction::Camera,
+        model::{Bounds, LayerId, NetId, ObjectId, Point, Zone, ZoneKind},
+        task::CancellationToken,
+    };
+    use std::{sync::Arc, time::Instant};
+
+    let cancel = CancellationToken::default();
+    let layer_count = 16u32;
+    let traces_per_layer = 4000u32; // 64,000 diagonal traces across 16 layers
+    let mut segments = Vec::with_capacity((layer_count * traces_per_layer) as usize);
+    let mut id = 1u32;
+    for layer in 1..=layer_count {
+        for i in 0..traces_per_layer {
+            let x = -50.0 + f64::from(i % 100) * 1.0;
+            let y = -50.0 + f64::from(i / 100) * 2.5;
+            let mut seg = make_segment(id, (i % 64) + 1, [x, y], [x + 0.8, y + 0.8], 0.15);
+            seg.layer = LayerId(layer);
+            segments.push(seg);
+            id += 1;
+        }
+    }
+    let rect_ring = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        vec![
+            Point::new(x0, y0),
+            Point::new(x1, y0),
+            Point::new(x1, y1),
+            Point::new(x0, y1),
+        ]
+    };
+    // 16 layers * 16 zones = 256 holed zones, each with 16 small voids (4,096 voids total).
+    let mut zones = Vec::with_capacity((layer_count * 16) as usize);
+    for layer in 1..=layer_count {
+        for zi in 0..16u32 {
+            let bx = -48.0 + f64::from(zi % 4) * 24.0;
+            let by = -48.0 + f64::from(zi / 4) * 24.0;
+            let mut rings = Vec::with_capacity(17);
+            rings.push(rect_ring(bx, by, bx + 20.0, by + 20.0));
+            for hi in 0..16u32 {
+                let hx = bx + 2.0 + f64::from(hi % 4) * 4.5;
+                let hy = by + 2.0 + f64::from(hi / 4) * 4.5;
+                rings.push(rect_ring(hx, hy, hx + 0.25, hy + 0.25));
+            }
+            zones.push(Zone {
+                id: ObjectId(id),
+                layer: LayerId(layer),
+                net: NetId((zi % 8) + 1),
+                kind: ZoneKind::Dynamic,
+                paths: vec![],
+                mesh: CopperMesh::build(&rings, &[], &MeshLimits::default(), &cancel).unwrap(),
+            });
+            id += 1;
+        }
+    }
+
+    let tracks = Arc::new(
+        crate::tracks::PreparedTracks::build(&segments, Default::default(), &cancel).unwrap(),
+    );
+    let copper = Arc::new(
+        crate::copper::PreparedCopper::build(&zones, Default::default(), &cancel).unwrap(),
+    );
+    let layer_order: Vec<LayerId> = (1..=layer_count).map(LayerId).collect();
+    let colors: BTreeMap<LayerId, [f32; 4]> = layer_order
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| {
+            let t = i as f32 / layer_count as f32;
+            (
+                l,
+                [0.2 + 0.7 * t, 0.8 - 0.5 * t, 0.3 + 0.5 * (1.0 - t), 1.0],
+            )
+        })
+        .collect();
+    let mut display = BoardDisplay {
+        active_layer: Some(LayerId(layer_count)),
+        global_opacity: 1.0,
+        ..BoardDisplay::default()
+    };
+    display.appearance.set_color(
+        ColorTarget::Net(NetId(1), NetColorKind::All),
+        Some(RgbColor([255, 220, 40])),
+    );
+    display.hidden_nets.insert(NetId(2));
+
+    let camera = Camera {
+        center: Point::default(),
+        pixels_per_mm: 1.2,
+        flipped: false,
+    };
+    let trace_frame = TraceFrame {
+        net_colors: None,
+        pattern: None,
+        object_filter: Default::default(),
+        brightness: 1.0,
+        object_colors: None,
+        pass: OverlayPass::Base,
+        filled: true,
+        hover_selection: None,
+        color_mode: pomelo_core::display::ColorMode::Layer,
+        tracks,
+        bounds: Bounds {
+            min: Point::new(-52.0, -52.0),
+            max: Point::new(52.0, 52.0),
+        },
+        camera: Some(camera),
+        scale_factor: 1.0,
+        colors: Arc::new(colors),
+        fallback_color: [0.6, 0.68, 0.73, 1.0],
+        material_override: None,
+        opacity: 1.0,
+        highlighted_objects: None,
+        highlighted_net: None,
+        highlighted_trace: None,
+        highlighted_object: None,
+        hovered_object: None,
+        highlighted_related_objects: None,
+    };
+    let mut frame = crate::backend::BoardFrame {
+        placement_outlines: None,
+        placements: None,
+        curves: None,
+        glyphs: None,
+        labels: None,
+        zone_outlines: None,
+        traces: trace_frame,
+        drawings: None,
+        texts: None,
+        display: Arc::new(display.clone()),
+        pads: None,
+        drills: None,
+        drill_color: [0.5, 0.5, 0.5, 1.0],
+        copper,
+        copper_opacity: 0.35,
+        layer_order: Arc::new(layer_order),
+        navigating: false,
+    };
+
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let mut renderer = make_board_renderer();
+    // Warm up uploads to completion.
+    for _ in 0..8 {
+        let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    }
+
+    // 1) Measure full opaque + net-color-override frame (after ColorRuns warm-up).
+    let mut cam_zoom = camera;
+    cam_zoom.pixels_per_mm = 1.4;
+    frame.traces.camera = Some(cam_zoom);
+    let t_full = Instant::now();
+    let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    while renderer.cache_statistics().refining {
+        let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    }
+    let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+
+    // 2) Measure hover/idle cache hit.
+    let t_hit = Instant::now();
+    let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    let hit_ms = t_hit.elapsed().as_secs_f64() * 1000.0;
+
+    // 3) Measure active-layer toggle via prefix checkpoint.
+    display.shadow.enabled = true;
+    display.shadow.brightness = 1.0;
+    display.shadow.dim_active = true;
+    frame.display = Arc::new(display);
+    let t_prefix = Instant::now();
+    let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    while renderer.cache_statistics().refining {
+        let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    }
+    let prefix_ms = t_prefix.elapsed().as_secs_f64() * 1000.0;
+
+    let stats = renderer.cache_statistics();
+    eprintln!(
+        "[2D Benchmark: 16 layers, 64k diagonal traces, 256 holed zones / 4096 voids] full={full_ms:.2}ms, prefix_checkpoint={prefix_ms:.2}ms, base_hit={hit_ms:.2}ms, stats={stats:?}"
+    );
+    assert!(stats.base_hits >= 1);
+    assert!(stats.prefix_hits >= 1);
+}

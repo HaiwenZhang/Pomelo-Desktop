@@ -534,6 +534,12 @@ impl BoardRenderer {
     pub fn cache_statistics(&self) -> super::board_cache::BoardCacheStatistics {
         self.cache_telemetry.snapshot()
     }
+    #[cfg(test)]
+    pub(crate) fn set_progressive_budget(&mut self, budget: std::time::Duration) {
+        if let Some(cache) = self.cache.as_mut() {
+            cache.set_progressive_budget(budget);
+        }
+    }
     pub fn with_cache_telemetry(
         mut self,
         telemetry: Arc<super::board_cache::BoardCacheTelemetry>,
@@ -1046,10 +1052,11 @@ impl NativeGpuRenderer for BoardRenderer {
         let mut run_pass = |this: &mut Self,
                             pass: OverlayPass,
                             camera_override: Option<pomelo_core::interaction::Camera>,
+                            slice: super::board_cache::CommandSlice,
                             zones: &mut u64,
                             custom_zones: &mut u64|
          -> anyhow::Result<()> {
-            if pass == OverlayPass::Base {
+            if pass == OverlayPass::Base && slice.include_outline {
                 let mut base_outline = base.clone();
                 if let Some(cam) = camera_override {
                     base_outline.camera = Some(cam);
@@ -1090,7 +1097,7 @@ impl NativeGpuRenderer for BoardRenderer {
             } else {
                 pass
             };
-            for &(layer, category) in commands.iter() {
+            for &(layer, category) in &commands[slice.start..slice.end] {
                 if category != Category::Drill && !frame.display.category_visible(layer, category) {
                     continue;
                 }
@@ -1552,22 +1559,41 @@ impl NativeGpuRenderer for BoardRenderer {
         let mut cache = self.cache.take().unwrap_or_else(|| {
             super::board_cache::BoardCache::new(Arc::clone(&self.cache_telemetry))
         });
-        let base_result = cache.draw_base(context, frame, upload_sig, |camera_override| {
-            run_pass(
-                self,
-                OverlayPass::Base,
-                camera_override,
-                &mut zones,
-                &mut custom_zones,
-            )
-        });
+        let base_result = cache.draw_base(
+            context,
+            frame,
+            upload_sig,
+            commands.as_slice(),
+            |camera_override, slice| {
+                run_pass(
+                    self,
+                    OverlayPass::Base,
+                    camera_override,
+                    slice,
+                    &mut zones,
+                    &mut custom_zones,
+                )
+            },
+        );
         self.cache = Some(cache);
         base_result?;
+        let full_overlay_slice = super::board_cache::CommandSlice {
+            include_outline: false,
+            start: 0,
+            end: commands.len(),
+        };
         for pass in [OverlayPass::Selection, OverlayPass::Hover] {
             if !frame.traces.has_overlay(pass) {
                 continue;
             }
-            run_pass(self, pass, None, &mut zones, &mut custom_zones)?;
+            run_pass(
+                self,
+                pass,
+                None,
+                full_overlay_slice,
+                &mut zones,
+                &mut custom_zones,
+            )?;
         }
         self.cached_zones = zones;
         self.cached_custom_zones = custom_zones;

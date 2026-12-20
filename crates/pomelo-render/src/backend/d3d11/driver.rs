@@ -5,8 +5,8 @@ use super::super::{
     common::{
         Rect,
         driver::{
-            BoardBlitUniforms, Draw, MaterialUniforms, StencilMode, StencilScope, TraceBatchDraw,
-            TraceCompositeUniforms, TracePaintPass,
+            BoardBlitUniforms, Draw, MaterialUniforms, StencilDirtyGrid, StencilMode, StencilScope,
+            TraceBatchDraw, TraceCompositeUniforms, TracePaintPass,
         },
     },
 };
@@ -144,6 +144,7 @@ pub(crate) struct Device<'a> {
     offscreen: RefCell<Option<OffscreenTarget>>,
     override_opacity: Cell<Option<f32>>,
     clip_override: Cell<Option<Rect>>,
+    stencil_dirty: Cell<StencilDirtyGrid>,
 }
 impl<'a> Device<'a> {
     pub(crate) fn new(
@@ -164,6 +165,7 @@ impl<'a> Device<'a> {
             offscreen: RefCell::new(None),
             override_opacity: Cell::new(None),
             clip_override: Cell::new(None),
+            stencil_dirty: Cell::new(StencilDirtyGrid::all_dirty()),
         }
     }
     pub(super) fn from_paint(context: &gpui::D3D11PaintContext<'a>) -> Self {
@@ -216,8 +218,14 @@ impl<'a> Device<'a> {
         };
         f()
     }
-    fn effective_opacity(&self) -> f32 {
+    pub(crate) fn effective_opacity(&self) -> f32 {
         self.override_opacity.get().unwrap_or(self.opacity)
+    }
+    pub(crate) fn stencil_rect_needs_clear(&self, rect: Rect, viewport: [f32; 2]) -> bool {
+        let mut grid = self.stencil_dirty.get();
+        let dirty = grid.check_and_mark(rect, viewport);
+        self.stencil_dirty.set(grid);
+        dirty
     }
     fn current_color_format(&self) -> DXGI_FORMAT {
         let output = self.capture_output();
@@ -1351,12 +1359,14 @@ impl<'a> Device<'a> {
             device: &'b Device<'a>,
             previous_offscreen: Option<OffscreenTarget>,
             previous_opacity: Option<f32>,
+            previous_stencil_dirty: StencilDirtyGrid,
             saved: OutputState,
         }
         impl Drop for Guard<'_, '_> {
             fn drop(&mut self) {
                 *self.device.offscreen.borrow_mut() = self.previous_offscreen.take();
                 self.device.override_opacity.set(self.previous_opacity);
+                self.device.stencil_dirty.set(self.previous_stencil_dirty);
                 self.device.restore_output(&self.saved);
                 self.device.invalidate_draw_state();
             }
@@ -1381,11 +1391,13 @@ impl<'a> Device<'a> {
             stencil: surface.stencil_dsv.clone(),
         });
         let previous_opacity = self.override_opacity.replace(Some(1.0));
+        let previous_stencil_dirty = self.stencil_dirty.replace(StencilDirtyGrid::clean());
         self.invalidate_draw_state();
         let _guard = Guard {
             device: self,
             previous_offscreen,
             previous_opacity,
+            previous_stencil_dirty,
             saved,
         };
         f()

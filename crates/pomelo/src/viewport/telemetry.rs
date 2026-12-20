@@ -1,5 +1,7 @@
 //! Upload and readiness counters shared between the viewport and its renderer.
-use pomelo_render::backend::native::{BoardRenderer, CopperTelemetry, TraceTelemetry};
+use pomelo_render::backend::native::{
+    BoardCacheTelemetry, BoardRenderer, CopperTelemetry, TraceTelemetry,
+};
 use std::sync::Arc;
 
 /// One handle per renderer source; cloning shares the same atomic counters.
@@ -18,13 +20,14 @@ pub(super) struct RendererTelemetry {
     pub source_strokes: Arc<TraceTelemetry>,
     pub zone_outlines: Arc<TraceTelemetry>,
     pub labels: Arc<TraceTelemetry>,
+    pub cache: Arc<BoardCacheTelemetry>,
 }
 
 /// Upload progress and visible readiness; any change requires a repaint.
 #[derive(PartialEq, Eq)]
 pub(super) struct Progress {
-    uploads: [u64; 13],
-    ready: [bool; 14],
+    uploads: [u64; 14],
+    ready: [bool; 15],
 }
 
 impl RendererTelemetry {
@@ -39,6 +42,7 @@ impl RendererTelemetry {
             Arc::clone(&self.drawings),
             Arc::clone(&self.texts),
         )
+        .with_cache_telemetry(Arc::clone(&self.cache))
         .with_source_stroke_telemetry(Arc::clone(&self.source_strokes))
         .with_custom_outline_telemetry(Arc::clone(&self.custom_outlines))
         .with_zone_outline_telemetry(Arc::clone(&self.zone_outlines))
@@ -61,8 +65,8 @@ impl RendererTelemetry {
         ]
         .map(|telemetry| telemetry.snapshot());
         let (copper, custom_pads) = (self.copper.snapshot(), self.custom_pads.snapshot());
-        let mut uploads = [0; 13];
-        let mut ready = [false; 14];
+        let mut uploads = [0; 14];
+        let mut ready = [false; 15];
         for (index, statistics) in instances.iter().enumerate() {
             uploads[index] = statistics.uploaded_instances;
             ready[index] = statistics.visible_ready;
@@ -78,6 +82,9 @@ impl RendererTelemetry {
         let outlines = self.placement_outlines.snapshot();
         uploads[12] = outlines.uploaded_instances;
         ready[13] = outlines.visible_ready;
+        let cache = self.cache.snapshot();
+        uploads[13] = cache.progressive_slices;
+        ready[14] = !cache.refining;
         Progress { uploads, ready }
     }
 }

@@ -1,4 +1,5 @@
 //! Shared native GPU context and pipeline scheduling.
+mod color_runs;
 pub(super) mod copper;
 mod net_runs;
 mod object_filter;

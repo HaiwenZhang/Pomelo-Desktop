@@ -27,11 +27,11 @@ fn vertex_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u3
     let t = traces[u.batch.x + iid];
     let low = relative(t.bounds_min);
     let high = relative(t.bounds_max);
+    let px = u.viewport.z / u.view.x;
     let limit = u.canvas.zw * 0.5 / u.view.x;
-    let lo = clamp(low.xy + low.zw - vec2f(2.0 * u.viewport.z / u.view.x), - limit, limit);
-    let hi = clamp(high.xy + high.zw + vec2f(2.0 * u.viewport.z / u.view.x), - limit, limit);
+    let lo = clamp(low.xy + low.zw - vec2f(2.0 * px), - limit, limit);
+    let hi = clamp(high.xy + high.zw + vec2f(2.0 * px), - limit, limit);
     var o: Out;
-    o.position = screen_position(u.canvas.xy + u.canvas.zw * 0.5 + mix(lo, hi, quad_corner(vid)) * vec2f(u.view.y, - 1.0) * u.view.x);
     o.a = relative(t.a);
     o.b = relative(t.b);
     o.center = relative(t.center);
@@ -49,7 +49,57 @@ fn vertex_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u3
         o.position = vec4f(-4.0, -4.0, 0.0, 1.0);
         return o;
     }
-    if t.flags.x == 0u && !any(lo >= hi) && length((o.b.xy + o.b.zw) - (o.a.xy + o.a.zw)) * u.view.x / u.viewport.z > 16384.0 {
+    let corner = quad_corner(vid);
+    var world_pos = mix(lo, hi, corner);
+    let a_rel = o.a.xy + o.a.zw;
+    let b_rel = o.b.xy + o.b.zw;
+    let seg = b_rel - a_rel;
+    let seg_len = length(seg);
+    let max_coord = max(max(abs(a_rel.x), abs(a_rel.y)), max(abs(b_rel.x), abs(b_rel.y)));
+    if t.flags.x == 0u && !any(lo >= hi) && max_coord <= 65536.0 * px {
+        let width_world = select(bitcast<f32>(t.flags.z), 0.0, (t.flags.w & 4u) != 0u);
+        let r = max(width_world * 0.5, px * 0.65) + 2.5 * px;
+        if seg_len > r * 0.5 {
+            let clip_box = limit + vec2f(r);
+            var t0 = 0.0;
+            var t1 = 1.0;
+            var outside = false;
+            if abs(seg.x) < 1e-20 {
+                if a_rel.x < -clip_box.x || a_rel.x > clip_box.x {
+                    outside = true;
+                }
+            } else {
+                let inv_x = 1.0 / seg.x;
+                let tx0 = (-clip_box.x - a_rel.x) * inv_x;
+                let tx1 = (clip_box.x - a_rel.x) * inv_x;
+                t0 = max(t0, min(tx0, tx1));
+                t1 = min(t1, max(tx0, tx1));
+            }
+            if abs(seg.y) < 1e-20 {
+                if a_rel.y < -clip_box.y || a_rel.y > clip_box.y {
+                    outside = true;
+                }
+            } else {
+                let inv_y = 1.0 / seg.y;
+                let ty0 = (-clip_box.y - a_rel.y) * inv_y;
+                let ty1 = (clip_box.y - a_rel.y) * inv_y;
+                t0 = max(t0, min(ty0, ty1));
+                t1 = min(t1, max(ty0, ty1));
+            }
+            if outside || t0 > t1 {
+                o.position = vec4f(-4.0, -4.0, 0.0, 1.0);
+                return o;
+            }
+            let ca = a_rel + seg * t0;
+            let cb = a_rel + seg * t1;
+            let dir = seg / seg_len;
+            let perp = vec2f(-dir.y, dir.x);
+            let along = mix(ca - dir * r, cb + dir * r, corner.x);
+            world_pos = along + perp * ((corner.y * 2.0 - 1.0) * r);
+        }
+    }
+    o.position = screen_position(u.canvas.xy + u.canvas.zw * 0.5 + world_pos * vec2f(u.view.y, - 1.0) * u.view.x);
+    if t.flags.x == 0u && !any(lo >= hi) && seg_len * u.view.x / u.viewport.z > 16384.0 {
         let dx = ds_add(o.b.xz, - o.a.xz);
         let dy = ds_add(o.b.yw, - o.a.yw);
         let d = vec4f(dx.x, dy.x, dx.y, dy.y);

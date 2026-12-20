@@ -39,6 +39,12 @@ pub struct CopperBatch {
     /// Static earcut meshes leave this absent.
     pub parity_rings: Option<Vec<ParityRing>>,
     pub hole_ranges: Vec<FilterHole>,
+    /// Minimum/maximum minor-axis span (`min(dx, dy)`) across `hole_ranges`, for O(1) ObjectFilter fast paths.
+    pub min_hole_minor: f64,
+    pub max_hole_minor: f64,
+    /// Minimum/maximum major-axis span (`max(dx, dy)`) across `hole_ranges`, for O(1) sub-pixel void culling.
+    pub min_hole_major: f64,
+    pub max_hole_major: f64,
 }
 
 #[derive(Debug)]
@@ -80,6 +86,10 @@ impl CopperBatch {
             curved: true,
             parity_rings: Some(ranges),
             hole_ranges: Vec::new(),
+            min_hole_minor: f64::INFINITY,
+            max_hole_minor: 0.0,
+            min_hole_major: f64::INFINITY,
+            max_hole_major: 0.0,
         })
     }
     pub fn outer_indices(&self) -> Range<u32> {
@@ -290,6 +300,18 @@ impl PreparedCopper {
                     result.indices.push(index);
                 }
             }
+            let (mut min_hole_minor, mut max_hole_minor) = (f64::INFINITY, 0.0_f64);
+            let (mut min_hole_major, mut max_hole_major) = (f64::INFINITY, 0.0_f64);
+            for hole in &hole_ranges {
+                let dx = (hole.bounds.max.x - hole.bounds.min.x).max(0.0);
+                let dy = (hole.bounds.max.y - hole.bounds.min.y).max(0.0);
+                let minor = dx.min(dy);
+                let major = dx.max(dy);
+                min_hole_minor = min_hole_minor.min(minor);
+                max_hole_minor = max_hole_minor.max(minor);
+                min_hole_major = min_hole_major.min(major);
+                max_hole_major = max_hole_major.max(major);
+            }
             result.batches.push(CopperBatch {
                 object: zone.id,
                 selected_object: pomelo_core::selection::SelectedObject::Zone(zone.id),
@@ -306,6 +328,10 @@ impl PreparedCopper {
                 curved: mesh.curved,
                 parity_rings: None,
                 hole_ranges,
+                min_hole_minor,
+                max_hole_minor,
+                min_hole_major,
+                max_hole_major,
             });
             next_vertex += mesh.vertices.len() as u32;
             next_index += mesh.indices.len() as u32;

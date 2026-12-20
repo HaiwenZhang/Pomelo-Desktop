@@ -130,13 +130,18 @@ fn page_ranges(
     Ok((pages, batch_pages))
 }
 
+struct LayerBatches {
+    indices: Vec<usize>,
+    ranges: super::pad_ranges::PadRanges,
+}
+
 pub(crate) struct UploadedCopper {
     pub source: Arc<PreparedCopper>,
     pub active: bool,
     pages: Vec<CopperPage>,
     batch_pages: Vec<usize>,
-    /// Original batch order within each layer; no geometry is duplicated.
-    layer_batches: BTreeMap<pomelo_core::model::LayerId, Vec<usize>>,
+    /// Original batch order within each layer with hierarchical bounds; no geometry is duplicated.
+    layer_batches: BTreeMap<pomelo_core::model::LayerId, LayerBatches>,
     #[cfg(test)]
     pub force_stencil: bool,
 }
@@ -182,17 +187,32 @@ impl UploadedCopper {
         for batch in &source.batches {
             *counts.entry(batch.layer).or_insert(0usize) += 1;
         }
-        let mut layer_batches = BTreeMap::new();
+        let mut layer_indices: BTreeMap<pomelo_core::model::LayerId, Vec<usize>> = BTreeMap::new();
         for (layer, count) in counts {
             let mut indices = Vec::new();
             indices.try_reserve_exact(count)?;
-            layer_batches.insert(layer, indices);
+            layer_indices.insert(layer, indices);
         }
         for (index, batch) in source.batches.iter().enumerate() {
-            layer_batches
+            layer_indices
                 .get_mut(&batch.layer)
                 .context("GPU_COPPER_LAYER_MISSING")?
                 .push(index);
+        }
+        let mut layer_batches = BTreeMap::new();
+        for (layer, indices) in layer_indices {
+            let ranges = super::pad_ranges::PadRanges::build(indices.iter().map(|&idx| {
+                source.batches[idx].bounds.map_or(
+                    [
+                        f64::NEG_INFINITY,
+                        f64::NEG_INFINITY,
+                        f64::INFINITY,
+                        f64::INFINITY,
+                    ],
+                    |b| [b.min.x, b.min.y, b.max.x, b.max.y],
+                )
+            }))?;
+            layer_batches.insert(layer, LayerBatches { indices, ranges });
         }
         let (ranges, batch_pages) = page_ranges(
             &source,
@@ -553,23 +573,66 @@ impl Pipeline {
         };
         let (mut draws, mut zones) = (0, 0);
         let mut pending: Option<DirectRun<'_>> = None;
+        let base_rect = Rect {
+            left: clip.origin.x.0.floor().max(0.0) as i32,
+            top: clip.origin.y.0.floor().max(0.0) as i32,
+            right: (clip.origin.x.0 + clip.size.width.0)
+                .ceil()
+                .min(context.viewport[0]) as i32,
+            bottom: (clip.origin.y.0 + clip.size.height.0)
+                .ceil()
+                .min(context.viewport[1]) as i32,
+        };
+        if base_rect.right <= base_rect.left || base_rect.bottom <= base_rect.top {
+            return Ok((0, 0));
+        }
+        let cull_rect = match context.device.clip_override() {
+            Some(limit) => match base_rect.intersect(limit) {
+                Some(clipped) => clipped,
+                None => return Ok((0, 0)),
+            },
+            None => base_rect,
+        };
+        let view_a = camera.view_to_board(
+            pomelo_core::model::Point::new(
+                f64::from(cull_rect.left) - f64::from(bounds.origin.x.0),
+                f64::from(cull_rect.top) - f64::from(bounds.origin.y.0),
+            ),
+            f64::from(width),
+            f64::from(height),
+        );
+        let view_b = camera.view_to_board(
+            pomelo_core::model::Point::new(
+                f64::from(cull_rect.right) - f64::from(bounds.origin.x.0),
+                f64::from(cull_rect.bottom) - f64::from(bounds.origin.y.0),
+            ),
+            f64::from(width),
+            f64::from(height),
+        );
+        let view_pad = 2.0 / camera.pixels_per_mm;
+        let view_bounds = [
+            view_a.x.min(view_b.x) - view_pad,
+            view_a.y.min(view_b.y) - view_pad,
+            view_a.x.max(view_b.x) + view_pad,
+            view_a.y.max(view_b.y) + view_pad,
+        ];
+        let logical_scale = camera.pixels_per_mm / f64::from(frame.scale_factor);
+        let phys_scale = camera.pixels_per_mm;
+        let user_void_thresh = f64::from(
+            frame
+                .object_filter
+                .threshold(pomelo_core::display::filter::FilterKind::Void),
+        );
         let indexed_layer = layer;
         // The pixel reference keeps the original whole-source scan.
         #[cfg(test)]
         let indexed_layer = indexed_layer.filter(|_| !cache.force_stencil);
-        let indices = indexed_layer.and_then(|layer| cache.layer_batches.get(&layer));
-        let count = if indexed_layer.is_some() {
-            indices.map_or(0, Vec::len)
-        } else {
-            cache.source.batches.len()
-        };
-        for index in 0..count {
-            let batch_index = indices.map_or(index, |indices| indices[index]);
+        let mut draw_batch = |batch_index: usize| -> anyhow::Result<()> {
             let batch = &cache.source.batches[batch_index];
             if layer.is_some_and(|layer| batch.layer != layer)
                 || visible.is_some_and(|test| !test(batch))
             {
-                continue;
+                return Ok(());
             }
             let filter_bounds = batch.bounds;
             let replacement = overrides
@@ -582,7 +645,7 @@ impl Pipeline {
             if replacement.is_some_and(|entry| {
                 entry.source.vertex_count() == 0 || entry.source.index_count() == 0
             }) {
-                continue;
+                return Ok(());
             }
             let cache = replacement.unwrap_or(cache);
             let batch = replacement
@@ -598,7 +661,7 @@ impl Pipeline {
             if (frame.pass != board::OverlayPass::Base && overlay.is_none())
                 || overlay.is_some_and(|color| color[3] <= 0.0)
             {
-                continue;
+                return Ok(());
             }
             let zone = matches!(
                 batch.selected_object,
@@ -614,17 +677,15 @@ impl Pipeline {
                 _ => pomelo_core::display::filter::FilterKind::Copper,
             };
             if filter_bounds.is_some_and(|b| {
-                !frame.object_filter.bounds_visible(
-                    filter_kind,
-                    b,
-                    camera.pixels_per_mm / f64::from(frame.scale_factor),
-                )
+                !frame
+                    .object_filter
+                    .bounds_visible(filter_kind, b, logical_scale)
             }) {
-                continue;
+                return Ok(());
             }
             let zone_overlay = zone && frame.pass != board::OverlayPass::Base;
             if zone && opacity <= 0.0 && !zone_overlay {
-                continue;
+                return Ok(());
             }
             // Zone overlays add sparse white dots over the unchanged base material.
             // Custom pads keep their own existing overlay treatment.
@@ -651,31 +712,27 @@ impl Pipeline {
                 || (batch.vertex_start as usize + batch.vertex_count as usize)
                     > page.ranges.vertices.start + page.vertex_uploaded
             {
-                continue;
+                return Ok(());
             }
             let Some(zone_bounds) = batch.bounds else {
-                continue;
+                return Ok(());
             };
             let a = camera.board_to_view(zone_bounds.min, f64::from(width), f64::from(height));
             let b = camera.board_to_view(zone_bounds.max, f64::from(width), f64::from(height));
             let left = (a.x.min(b.x) + f64::from(bounds.origin.x.0))
                 .floor()
-                .max(f64::from(clip.origin.x.0))
-                .max(0.0);
+                .max(f64::from(cull_rect.left));
             let top = (a.y.min(b.y) + f64::from(bounds.origin.y.0))
                 .floor()
-                .max(f64::from(clip.origin.y.0))
-                .max(0.0);
+                .max(f64::from(cull_rect.top));
             let right = (a.x.max(b.x) + f64::from(bounds.origin.x.0))
                 .ceil()
-                .min(f64::from(clip.origin.x.0 + clip.size.width.0))
-                .min(f64::from(context.viewport[0]));
+                .min(f64::from(cull_rect.right));
             let bottom = (a.y.max(b.y) + f64::from(bounds.origin.y.0))
                 .ceil()
-                .min(f64::from(clip.origin.y.0 + clip.size.height.0))
-                .min(f64::from(context.viewport[1]));
+                .min(f64::from(cull_rect.bottom));
             if right <= left || bottom <= top {
-                continue;
+                return Ok(());
             }
             let rect = Rect {
                 left: left.floor() as i32,
@@ -732,12 +789,26 @@ impl Pipeline {
             };
             let annotated = annotations.is_some()
                 && annotation_owners.is_none_or(|owners| owners.contains(&batch.object));
-            let direct = batch.parity_rings.is_none() && holes.is_empty() && !annotated;
+            // Automatic sub-pixel void culling + O(1) ObjectFilter fast paths for zones.
+            let all_holes_culled = zone
+                && batch.parity_rings.is_none()
+                && !batch.hole_ranges.is_empty()
+                && ((user_void_thresh > 0.0
+                    && batch.max_hole_minor * logical_scale < user_void_thresh)
+                    || batch.max_hole_major * phys_scale < 0.5);
+            let no_holes_culled = !zone
+                || batch.hole_ranges.is_empty()
+                || ((user_void_thresh == 0.0
+                    || batch.min_hole_minor * logical_scale >= user_void_thresh)
+                    && batch.min_hole_major * phys_scale >= 0.5);
+            let direct = batch.parity_rings.is_none()
+                && (holes.is_empty() || all_holes_culled)
+                && !annotated;
             #[cfg(test)]
             let direct = direct && !cache.force_stencil;
             if direct {
                 // The original earcut exterior is also the shade mesh. Without
-                // holes or clipped labels its coverage needs no private stencil.
+                // visible holes or clipped labels its coverage needs no private stencil.
                 // Keep inherited coverage if the caller already has a mask.
                 // Indexed copper vertices do not read the clear-quad rectangle.
                 // Merge only contiguous original indices with identical material
@@ -772,7 +843,7 @@ impl Pipeline {
                     });
                 }
                 zones += 1;
-                continue;
+                return Ok(());
             }
             if let Some(run) = pending.take() {
                 run.draw(context, &self.pipeline)?;
@@ -781,17 +852,25 @@ impl Pipeline {
             // End this private coverage scope before a subsequent direct batch,
             // otherwise it would inherit this zone's stale stencil contents.
             let _mask = context.device.stencil_scope(context.viewport)?;
-            encode(StencilMode::Clear, None)?;
-            draws += 1;
+            if context
+                .device
+                .stencil_rect_needs_clear(rect, context.viewport)
+            {
+                encode(StencilMode::Clear, None)?;
+                draws += 1;
+            }
             if let Some(rings) = &batch.parity_rings {
                 for ring in rings {
                     if !ring.outer
                         && ring.filter_bounds.is_some_and(|b| {
-                            !frame.object_filter.bounds_visible(
-                                pomelo_core::display::filter::FilterKind::Void,
-                                b,
-                                camera.pixels_per_mm / f64::from(frame.scale_factor),
-                            )
+                            let dx = (b.max.x - b.min.x).max(0.0);
+                            let dy = (b.max.y - b.min.y).max(0.0);
+                            dx.max(dy) * phys_scale < 0.5
+                                || !frame.object_filter.bounds_visible(
+                                    pomelo_core::display::filter::FilterKind::Void,
+                                    b,
+                                    logical_scale,
+                                )
                         })
                     {
                         continue;
@@ -811,26 +890,41 @@ impl Pipeline {
             } else {
                 encode(StencilMode::Exterior, Some(outer.clone()))?;
                 draws += 1;
-                if !holes.is_empty() {
-                    if zone
-                        && frame
-                            .object_filter
-                            .threshold(pomelo_core::display::filter::FilterKind::Void)
-                            > 0.0
-                    {
-                        for hole in &batch.hole_ranges {
-                            if frame.object_filter.bounds_visible(
-                                pomelo_core::display::filter::FilterKind::Void,
-                                hole.bounds,
-                                camera.pixels_per_mm / f64::from(frame.scale_factor),
-                            ) {
-                                encode(StencilMode::Holes, Some(hole.indices.clone()))?;
-                                draws += 1;
-                            }
-                        }
-                    } else {
+                if !holes.is_empty() && !all_holes_culled {
+                    if no_holes_culled {
                         encode(StencilMode::Holes, Some(holes.clone()))?;
                         draws += 1;
+                    } else {
+                        let mut hole_run: Option<std::ops::Range<u32>> = None;
+                        for hole in &batch.hole_ranges {
+                            let dx = (hole.bounds.max.x - hole.bounds.min.x).max(0.0);
+                            let dy = (hole.bounds.max.y - hole.bounds.min.y).max(0.0);
+                            let keep = dx.max(dy) * phys_scale >= 0.5
+                                && frame.object_filter.bounds_visible(
+                                    pomelo_core::display::filter::FilterKind::Void,
+                                    hole.bounds,
+                                    logical_scale,
+                                );
+                            if !keep {
+                                continue;
+                            }
+                            if let Some(run) = hole_run
+                                .as_mut()
+                                .filter(|run| run.end == hole.indices.start)
+                            {
+                                run.end = hole.indices.end;
+                            } else {
+                                if let Some(run) = hole_run.take() {
+                                    encode(StencilMode::Holes, Some(run))?;
+                                    draws += 1;
+                                }
+                                hole_run = Some(hole.indices.clone());
+                            }
+                        }
+                        if let Some(run) = hole_run {
+                            encode(StencilMode::Holes, Some(run))?;
+                            draws += 1;
+                        }
                     }
                 }
             }
@@ -847,6 +941,22 @@ impl Pipeline {
                 labels(batch)?;
             }
             zones += 1;
+            Ok(())
+        };
+        if let Some(layer_id) = indexed_layer {
+            if let Some(entry) = cache.layer_batches.get(&layer_id) {
+                let total = entry.indices.len();
+                entry.ranges.visible(view_bounds, 0..total, |sub| {
+                    for index in sub {
+                        draw_batch(entry.indices[index])?;
+                    }
+                    Ok(())
+                })?;
+            }
+        } else {
+            for index in 0..cache.source.batches.len() {
+                draw_batch(index)?;
+            }
         }
         if let Some(run) = pending {
             run.draw(context, &self.pipeline)?;

@@ -1,4 +1,5 @@
-//! Offscreen 2D base-board cache with pan-strip shifting, overview zoom warp and hover/selection reuse.
+//! Offscreen 2D base-board cache with pan-strip shifting, prefix-checkpoint reuse,
+//! overview zoom warp, hover/selection reuse, and interruptible progressive refinement.
 
 use super::{
     BoardFrame, NativeGpuContext, ObjectColors, TraceFrame,
@@ -9,7 +10,11 @@ use super::{
 };
 use anyhow::{Context as _, ensure};
 use pomelo_core::{
-    display::BoardDisplay,
+    appearance::pattern::FillPattern,
+    display::{
+        BoardDisplay, CellMode, ColorMode, DisplayCategory, LabelOptions, LayerPrimitive,
+        PlacementQuickview, filter::ObjectFilter,
+    },
     interaction::Camera,
     model::{Bounds, LayerId},
 };
@@ -17,16 +22,32 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
+
+/// Default per-frame CPU encode budget for interruptible progressive offscreen refinement.
+const DEFAULT_PROGRESSIVE_SLICE_BUDGET: Duration = Duration::from_millis(8);
+
+/// Slice of base-pass commands to render into the offscreen board surface.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CommandSlice {
+    pub include_outline: bool,
+    pub start: usize,
+    pub end: usize,
+}
 
 #[derive(Default)]
 pub struct BoardCacheTelemetry {
     base_hits: AtomicU64,
     pan_reuses: AtomicU64,
     overview_warps: AtomicU64,
+    prefix_hits: AtomicU64,
+    progressive_slices: AtomicU64,
+    progressive_cancels: AtomicU64,
     full_renders: AtomicU64,
+    refining: AtomicBool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -34,7 +55,11 @@ pub struct BoardCacheStatistics {
     pub base_hits: u64,
     pub pan_reuses: u64,
     pub overview_warps: u64,
+    pub prefix_hits: u64,
+    pub progressive_slices: u64,
+    pub progressive_cancels: u64,
     pub full_renders: u64,
+    pub refining: bool,
 }
 
 impl BoardCacheTelemetry {
@@ -43,7 +68,11 @@ impl BoardCacheTelemetry {
             base_hits: self.base_hits.load(Ordering::Relaxed),
             pan_reuses: self.pan_reuses.load(Ordering::Relaxed),
             overview_warps: self.overview_warps.load(Ordering::Relaxed),
+            prefix_hits: self.prefix_hits.load(Ordering::Relaxed),
+            progressive_slices: self.progressive_slices.load(Ordering::Relaxed),
+            progressive_cancels: self.progressive_cancels.load(Ordering::Relaxed),
             full_renders: self.full_renders.load(Ordering::Relaxed),
+            refining: self.refining.load(Ordering::Acquire),
         }
     }
 }
@@ -155,6 +184,224 @@ impl BaseKey {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct PrefixCommandState {
+    layer: LayerId,
+    category: DisplayCategory,
+    active: bool,
+    material_override_bits: Option<[u32; 4]>,
+    pattern: Option<FillPattern>,
+    brightness_bits: u32,
+    layer_alpha_bits: u32,
+    cell_mode: Option<CellMode>,
+    layer_color_bits: [u32; 4],
+}
+
+#[derive(Clone)]
+struct PrefixKey {
+    target_size: [u32; 2],
+    bounds_bits: [u32; 4],
+    rect: Rect,
+    scale_factor_bits: u32,
+    camera_bits: [u64; 3],
+    camera_flipped: bool,
+    source_ptrs: [usize; 12],
+    upload_sig: [u64; 17],
+    fallback_color_bits: [u32; 4],
+    copper_opacity_bits: u32,
+    global_opacity_bits: u32,
+    color_mode: ColorMode,
+    filled: bool,
+    static_shapes_fill_solid: bool,
+    object_filter: ObjectFilter,
+    show_copper: bool,
+    show_drawings: bool,
+    show_texts: bool,
+    quickview: Option<PlacementQuickview>,
+    label_options: LabelOptions,
+    active_layer_labels_only: bool,
+    active_layer_for_labels: Option<LayerId>,
+    display: Arc<BoardDisplay>,
+    object_colors: Option<Arc<ObjectColors>>,
+    commands: Vec<PrefixCommandState>,
+}
+
+impl PartialEq for PrefixKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.target_size == other.target_size
+            && self.bounds_bits == other.bounds_bits
+            && self.rect == other.rect
+            && self.scale_factor_bits == other.scale_factor_bits
+            && self.camera_bits == other.camera_bits
+            && self.camera_flipped == other.camera_flipped
+            && self.source_ptrs == other.source_ptrs
+            && self.upload_sig == other.upload_sig
+            && self.fallback_color_bits == other.fallback_color_bits
+            && self.copper_opacity_bits == other.copper_opacity_bits
+            && self.global_opacity_bits == other.global_opacity_bits
+            && self.color_mode == other.color_mode
+            && self.filled == other.filled
+            && self.static_shapes_fill_solid == other.static_shapes_fill_solid
+            && self.object_filter == other.object_filter
+            && self.show_copper == other.show_copper
+            && self.show_drawings == other.show_drawings
+            && self.show_texts == other.show_texts
+            && self.quickview == other.quickview
+            && self.label_options == other.label_options
+            && self.active_layer_labels_only == other.active_layer_labels_only
+            && self.active_layer_for_labels == other.active_layer_for_labels
+            && self.commands == other.commands
+            && object_colors_eq(&self.object_colors, &other.object_colors)
+            && (Arc::ptr_eq(&self.display, &other.display)
+                || (self.display.appearance.hide_net_colors
+                    == other.display.appearance.hide_net_colors
+                    && self.display.appearance.nets == other.display.appearance.nets
+                    && self.display.hidden_nets == other.display.hidden_nets))
+    }
+}
+
+impl PrefixKey {
+    fn build(
+        key: &BaseKey,
+        frame: &BoardFrame,
+        camera: Camera,
+        commands: &[(LayerId, DisplayCategory)],
+        split: usize,
+    ) -> Self {
+        let display = &frame.display;
+        let mut prefix_cmds = Vec::with_capacity(split);
+        for &(layer, category) in &commands[..split] {
+            let visible =
+                category == DisplayCategory::Drill || display.category_visible(layer, category);
+            let has_source = match category {
+                DisplayCategory::Drawing => {
+                    display.show_drawings
+                        && frame
+                            .drawings
+                            .as_ref()
+                            .is_some_and(|s| !s.instances.is_empty())
+                }
+                DisplayCategory::Text => {
+                    display.show_texts
+                        && (frame
+                            .texts
+                            .as_ref()
+                            .is_some_and(|s| !s.instances.is_empty())
+                            || frame
+                                .glyphs
+                                .as_ref()
+                                .is_some_and(|s| !s.instances.is_empty()))
+                }
+                DisplayCategory::Zone => display.show_copper && !frame.copper.batches.is_empty(),
+                DisplayCategory::ZoneOutline => {
+                    display.show_copper
+                        && frame
+                            .zone_outlines
+                            .as_ref()
+                            .is_some_and(|s| !s.instances.is_empty())
+                }
+                DisplayCategory::Trace => !frame.traces.tracks.instances.is_empty(),
+                DisplayCategory::Placement => {
+                    display.quickview.is_some()
+                        && (frame.placements.is_some() || frame.placement_outlines.is_some())
+                }
+                DisplayCategory::Pin | DisplayCategory::Via => frame.pads.is_some(),
+                DisplayCategory::Drill => frame.drills.is_some(),
+                _ => true,
+            };
+            let active = visible && has_source;
+            if !active {
+                prefix_cmds.push(PrefixCommandState {
+                    layer,
+                    category,
+                    active: false,
+                    material_override_bits: None,
+                    pattern: None,
+                    brightness_bits: 0,
+                    layer_alpha_bits: 0,
+                    cell_mode: None,
+                    layer_color_bits: [0; 4],
+                });
+                continue;
+            }
+            let material_override_bits = display
+                .appearance
+                .material(layer, category)
+                .map(|rgba| rgba.map(f32::to_bits));
+            let pattern = if display.filled
+                || !matches!(category, DisplayCategory::Pin | DisplayCategory::Via)
+            {
+                display.appearance.material_pattern(layer, category)
+            } else {
+                None
+            };
+            let cell_mode = match category {
+                DisplayCategory::Trace => Some(display.cell_mode(layer, LayerPrimitive::Traces)),
+                DisplayCategory::Pin => Some(display.cell_mode(layer, LayerPrimitive::Pads)),
+                DisplayCategory::Via => Some(display.cell_mode(layer, LayerPrimitive::Vias)),
+                DisplayCategory::Zone => Some(display.cell_mode(layer, LayerPrimitive::Copper)),
+                DisplayCategory::Placement => {
+                    Some(display.cell_mode(layer, LayerPrimitive::Components))
+                }
+                _ => None,
+            };
+            let layer_color_bits = frame
+                .traces
+                .colors
+                .get(&layer)
+                .copied()
+                .unwrap_or(frame.traces.fallback_color)
+                .map(f32::to_bits);
+            prefix_cmds.push(PrefixCommandState {
+                layer,
+                category,
+                active: true,
+                material_override_bits,
+                pattern,
+                brightness_bits: display.layer_brightness(layer).to_bits(),
+                layer_alpha_bits: display.layer_alpha(layer).to_bits(),
+                cell_mode,
+                layer_color_bits,
+            });
+        }
+        Self {
+            target_size: key.target_size,
+            bounds_bits: key.bounds_bits,
+            rect: key.rect,
+            scale_factor_bits: key.scale_factor_bits,
+            camera_bits: [
+                camera.center.x.to_bits(),
+                camera.center.y.to_bits(),
+                camera.pixels_per_mm.to_bits(),
+            ],
+            camera_flipped: camera.flipped,
+            source_ptrs: key.source_ptrs,
+            upload_sig: key.upload_sig,
+            fallback_color_bits: key.fallback_color_bits,
+            copper_opacity_bits: key.copper_opacity_bits,
+            global_opacity_bits: display.global_opacity.to_bits(),
+            color_mode: display.color_mode,
+            filled: display.filled,
+            static_shapes_fill_solid: display.static_shapes_fill_solid,
+            object_filter: display.object_filter,
+            show_copper: display.show_copper,
+            show_drawings: display.show_drawings,
+            show_texts: display.show_texts,
+            quickview: display.quickview,
+            label_options: display.label_options,
+            active_layer_labels_only: display.active_layer_labels_only,
+            active_layer_for_labels: if display.active_layer_labels_only {
+                display.active_layer
+            } else {
+                None
+            },
+            display: Arc::clone(&frame.display),
+            object_colors: frame.traces.object_colors.clone(),
+            commands: prefix_cmds,
+        }
+    }
+}
+
 struct CachedImage {
     surface: BoardSurface,
     key: BaseKey,
@@ -163,11 +410,31 @@ struct CachedImage {
     rect: Rect,
 }
 
+struct CheckpointImage {
+    surface: BoardSurface,
+    key: PrefixKey,
+    split: usize,
+}
+
+struct PendingRender {
+    surface: BoardSurface,
+    key: BaseKey,
+    camera: Camera,
+    next_cmd: usize,
+    split: usize,
+    prefix_key: Option<PrefixKey>,
+    checkpoint_saved: bool,
+    from_checkpoint: bool,
+}
+
 pub(super) struct BoardCache {
     blit: Option<BoardBlitPipeline>,
     base: Option<CachedImage>,
     spare: Option<BoardSurface>,
     overview: Option<CachedImage>,
+    checkpoint: Option<CheckpointImage>,
+    pending: Option<PendingRender>,
+    progressive_budget: Duration,
     pub(super) telemetry: Arc<BoardCacheTelemetry>,
 }
 
@@ -178,8 +445,16 @@ impl BoardCache {
             base: None,
             spare: None,
             overview: None,
+            checkpoint: None,
+            pending: None,
+            progressive_budget: DEFAULT_PROGRESSIVE_SLICE_BUDGET,
             telemetry,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_progressive_budget(&mut self, budget: Duration) {
+        self.progressive_budget = budget;
     }
 
     pub(super) fn reset(&mut self) {
@@ -187,6 +462,88 @@ impl BoardCache {
         self.base = None;
         self.spare = None;
         self.overview = None;
+        self.checkpoint = None;
+        self.pending = None;
+        self.telemetry.refining.store(false, Ordering::Release);
+    }
+
+    fn take_spare_or_create(
+        &mut self,
+        context: &NativeGpuContext<'_>,
+        target_size: [u32; 2],
+    ) -> anyhow::Result<BoardSurface> {
+        match self.spare.take() {
+            Some(surface) if context.device.board_surface_matches(&surface, target_size) => {
+                Ok(surface)
+            }
+            _ => context.device.create_board_surface(target_size),
+        }
+    }
+
+    fn cancel_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.spare = Some(pending.surface);
+            self.telemetry
+                .progressive_cancels
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.refining.store(false, Ordering::Release);
+        }
+    }
+
+    fn blit_fallback(
+        &self,
+        context: &NativeGpuContext<'_>,
+        frame: &BoardFrame,
+        camera: Camera,
+        canvas: [f32; 4],
+        rect: Rect,
+    ) -> anyhow::Result<bool> {
+        let target_size = context.device.target_size();
+        let blit = self.blit.as_ref().context("GPU_BOARD_BLIT_MISSING")?;
+        let primary = self
+            .base
+            .as_ref()
+            .filter(|c| {
+                context
+                    .device
+                    .board_surface_matches(&c.surface, target_size)
+                    && c.camera.flipped == camera.flipped
+            })
+            .or_else(|| {
+                self.overview.as_ref().filter(|ov| {
+                    context
+                        .device
+                        .board_surface_matches(&ov.surface, ov.surface.size)
+                        && ov.camera.flipped == camera.flipped
+                })
+            });
+        let Some(primary) = primary else {
+            return Ok(false);
+        };
+        let secondary = self.overview.as_ref().filter(|ov| {
+            !std::ptr::eq(*ov, primary)
+                && context
+                    .device
+                    .board_surface_matches(&ov.surface, ov.surface.size)
+                && ov.camera.flipped == camera.flipped
+        });
+        let uniforms = warped_blit_uniforms(
+            context.viewport,
+            rect,
+            camera,
+            canvas,
+            frame.traces.scale_factor,
+            primary,
+            secondary,
+        );
+        context.device.draw_board_blit(
+            blit,
+            &primary.surface,
+            secondary.map(|ov| &ov.surface),
+            &uniforms,
+            rect,
+        )?;
+        Ok(true)
     }
 
     pub(super) fn draw_base(
@@ -194,10 +551,16 @@ impl BoardCache {
         context: &NativeGpuContext<'_>,
         frame: &BoardFrame,
         upload_sig: [u64; 17],
-        mut render_base: impl FnMut(Option<Camera>) -> anyhow::Result<()>,
+        commands: &[(LayerId, DisplayCategory)],
+        mut render_slice: impl FnMut(Option<Camera>, CommandSlice) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        let full_slice = CommandSlice {
+            include_outline: true,
+            start: 0,
+            end: commands.len(),
+        };
         if !context.device.supports_board_cache() {
-            return render_base(None);
+            return render_slice(None, full_slice);
         }
         let bounds = context.bounds;
         let width = bounds.size.width.0;
@@ -207,7 +570,7 @@ impl BoardCache {
         }
         let target_size = context.device.target_size();
         if target_size[0] == 0 || target_size[1] == 0 {
-            return render_base(None);
+            return render_slice(None, full_slice);
         }
         let clip = context.clip_bounds();
         let rect = Rect {
@@ -229,16 +592,32 @@ impl BoardCache {
         if self.blit.is_none() {
             self.blit = Some(context.device.board_blit_pipeline()?);
         }
-        let blit = self.blit.as_ref().context("GPU_BOARD_BLIT_MISSING")?;
+
+        // Cancel any stale progressive offscreen render as soon as camera, display, or
+        // navigation state changes (interruptible redraw).
+        if let Some(pending) = self.pending.as_ref()
+            && (frame.navigating
+                || pending.key != key
+                || !same_camera(pending.camera, camera)
+                || !context
+                    .device
+                    .board_surface_matches(&pending.surface, target_size))
+        {
+            self.cancel_pending();
+        }
 
         // Path 1: Exact base-board cache hit (hover / selection / idle).
-        if let Some(cached) = self.base.as_ref()
-            && context
+        let base_hit = self.base.as_ref().is_some_and(|cached| {
+            context
                 .device
                 .board_surface_matches(&cached.surface, target_size)
-            && cached.key == key
-            && same_camera(cached.camera, camera)
-        {
+                && cached.key == key
+                && same_camera(cached.camera, camera)
+        });
+        if base_hit {
+            self.cancel_pending();
+            let cached = self.base.as_ref().context("GPU_BOARD_BASE_MISSING")?;
+            let blit = self.blit.as_ref().context("GPU_BOARD_BLIT_MISSING")?;
             let uniforms = identity_blit_uniforms(context.viewport, rect, target_size);
             context
                 .device
@@ -247,7 +626,8 @@ impl BoardCache {
             return Ok(());
         }
 
-        // Path 2: Pan-shift pixel reuse with L-strip redraws.
+        // Path 2: Pan-shift pixel reuse with L-strip redraws (including visible-only
+        // and phase-aligned stipple check).
         if let Some(cached) = self.base.as_ref()
             && context
                 .device
@@ -255,7 +635,6 @@ impl BoardCache {
             && cached.key == key
             && cached.camera.pixels_per_mm == camera.pixels_per_mm
             && cached.camera.flipped == camera.flipped
-            && !has_stipple_patterns(&frame.display)
         {
             let scale = camera.pixels_per_mm * f64::from(frame.traces.scale_factor);
             let flip = if camera.flipped { -1.0 } else { 1.0 };
@@ -265,23 +644,19 @@ impl BoardCache {
             let shift_y = dy_f.round() as i32;
             let residual_ok = (dx_f - f64::from(shift_x)).abs() <= 1e-3
                 && (dy_f - f64::from(shift_y)).abs() <= 1e-3;
+            let stipple_ok = !has_visible_stipple_patterns(&frame.display)
+                || stipple_shift_aligned(shift_x, shift_y, frame.traces.scale_factor);
             let rect_w = (rect.right - rect.left) as u32;
             let rect_h = (rect.bottom - rect.top) as u32;
-            if (shift_x != 0 || shift_y != 0)
+            if stipple_ok
+                && (shift_x != 0 || shift_y != 0)
                 && shift_x.unsigned_abs() < rect_w
                 && shift_y.unsigned_abs() < rect_h
                 && (frame.navigating || residual_ok)
             {
                 let (strips, copy) = pan_strips(rect, [shift_x, shift_y]);
                 if let Some(copy) = copy {
-                    let spare = match self.spare.take() {
-                        Some(surface)
-                            if context.device.board_surface_matches(&surface, target_size) =>
-                        {
-                            surface
-                        }
-                        _ => context.device.create_board_surface(target_size)?,
-                    };
+                    let spare = self.take_spare_or_create(context, target_size)?;
                     let mut cached = self.base.take().context("GPU_BOARD_BASE_MISSING")?;
                     context.device.clear_surface(&spare)?;
                     context.device.copy_surface_region(
@@ -296,9 +671,9 @@ impl BoardCache {
                     snapped.center.y += f64::from(shift_y) / scale;
                     context.device.with_offscreen(&spare, false, || {
                         for strip in strips.into_iter().flatten() {
-                            context
-                                .device
-                                .with_clip_override(Some(strip), || render_base(Some(snapped)))?;
+                            context.device.with_clip_override(Some(strip), || {
+                                render_slice(Some(snapped), full_slice)
+                            })?;
                         }
                         Ok(())
                     })?;
@@ -320,6 +695,7 @@ impl BoardCache {
                             None,
                         )
                     };
+                    let blit = self.blit.as_ref().context("GPU_BOARD_BLIT_MISSING")?;
                     context
                         .device
                         .draw_board_blit(blit, &cached.surface, None, &uniforms, rect)?;
@@ -355,6 +731,7 @@ impl BoardCache {
                 cached,
                 overview,
             );
+            let blit = self.blit.as_ref().context("GPU_BOARD_BLIT_MISSING")?;
             context.device.draw_board_blit(
                 blit,
                 &cached.surface,
@@ -368,20 +745,195 @@ impl BoardCache {
             return Ok(());
         }
 
-        // Path 4: Full exact base render into offscreen cache, then 1:1 blit.
-        let surface = match self.base.take() {
-            Some(cached)
-                if context
-                    .device
-                    .board_surface_matches(&cached.surface, target_size) =>
-            {
-                cached.surface
+        // Path 3.5 & Path 4: Prefix-checkpoint reuse or full exact render, with
+        // interruptible progressive slicing when a displayable fallback already exists.
+        let can_slice = !frame.navigating
+            && (self.base.is_some() || self.overview.is_some())
+            && commands.len() > 1;
+        let mut pending = if let Some(existing) = self.pending.take() {
+            existing
+        } else {
+            let split = checkpoint_split_index(commands, frame.display.active_layer);
+            let prefix_key = (split > 0 && split < commands.len())
+                .then(|| PrefixKey::build(&key, frame, camera, commands, split));
+            let checkpoint_hit = prefix_key.as_ref().is_some_and(|pk| {
+                self.checkpoint.as_ref().is_some_and(|cp| {
+                    cp.split == split
+                        && context
+                            .device
+                            .board_surface_matches(&cp.surface, target_size)
+                        && cp.key == *pk
+                })
+            });
+            let surface = if can_slice {
+                // Keep `self.base` intact so we can display it as a fallback if this
+                // render pauses mid-frame under the progressive slice budget.
+                self.take_spare_or_create(context, target_size)?
+            } else {
+                match self.base.take() {
+                    Some(cached)
+                        if context
+                            .device
+                            .board_surface_matches(&cached.surface, target_size) =>
+                    {
+                        cached.surface
+                    }
+                    _ => context.device.create_board_surface(target_size)?,
+                }
+            };
+            if checkpoint_hit {
+                let cp = self
+                    .checkpoint
+                    .as_ref()
+                    .context("GPU_BOARD_CHECKPOINT_MISSING")?;
+                context.device.copy_surface_region(
+                    &cp.surface,
+                    [0, 0],
+                    &surface,
+                    [0, 0],
+                    target_size,
+                )?;
+                PendingRender {
+                    surface,
+                    key: key.clone(),
+                    camera,
+                    next_cmd: split,
+                    split,
+                    prefix_key,
+                    checkpoint_saved: true,
+                    from_checkpoint: true,
+                }
+            } else {
+                // Explicitly clear the offscreen surface up-front so lazy encoders on
+                // Metal/wgpu never leave the surface uninitialized if slice 0 emits zero draws.
+                context.device.clear_surface(&surface)?;
+                PendingRender {
+                    surface,
+                    key: key.clone(),
+                    camera,
+                    next_cmd: 0,
+                    split,
+                    prefix_key,
+                    checkpoint_saved: false,
+                    from_checkpoint: false,
+                }
             }
-            _ => context.device.create_board_surface(target_size)?,
         };
-        context
-            .device
-            .with_offscreen(&surface, true, || render_base(None))?;
+
+        let slice_started = Instant::now();
+        let mut cmds_this_frame = 0usize;
+        if commands.is_empty() {
+            context.device.with_offscreen(&pending.surface, false, || {
+                render_slice(
+                    None,
+                    CommandSlice {
+                        include_outline: true,
+                        start: 0,
+                        end: 0,
+                    },
+                )
+            })?;
+        } else {
+            while pending.next_cmd < commands.len() {
+                if can_slice
+                    && cmds_this_frame > 0
+                    && slice_started.elapsed() >= self.progressive_budget
+                {
+                    break;
+                }
+                let include_outline = pending.next_cmd == 0 && !pending.from_checkpoint;
+                let stop_at = if !pending.checkpoint_saved
+                    && pending.prefix_key.is_some()
+                    && pending.next_cmd < pending.split
+                {
+                    pending.split
+                } else {
+                    commands.len()
+                };
+                if !can_slice {
+                    let start = pending.next_cmd;
+                    context.device.with_offscreen(&pending.surface, false, || {
+                        render_slice(
+                            None,
+                            CommandSlice {
+                                include_outline,
+                                start,
+                                end: stop_at,
+                            },
+                        )
+                    })?;
+                    cmds_this_frame += stop_at - start;
+                    pending.next_cmd = stop_at;
+                } else {
+                    context.device.with_offscreen(&pending.surface, false, || {
+                        let mut first = include_outline;
+                        while pending.next_cmd < stop_at {
+                            if cmds_this_frame > 0
+                                && slice_started.elapsed() >= self.progressive_budget
+                            {
+                                break;
+                            }
+                            let idx = pending.next_cmd;
+                            render_slice(
+                                None,
+                                CommandSlice {
+                                    include_outline: first,
+                                    start: idx,
+                                    end: idx + 1,
+                                },
+                            )?;
+                            first = false;
+                            pending.next_cmd += 1;
+                            cmds_this_frame += 1;
+                        }
+                        Ok(())
+                    })?;
+                }
+                if !pending.checkpoint_saved
+                    && pending.next_cmd == pending.split
+                    && let Some(prefix_key) = pending.prefix_key.clone()
+                {
+                    let cp_surface = match self.checkpoint.take() {
+                        Some(cp)
+                            if context
+                                .device
+                                .board_surface_matches(&cp.surface, target_size) =>
+                        {
+                            cp.surface
+                        }
+                        _ => context.device.create_board_surface(target_size)?,
+                    };
+                    context.device.copy_surface_region(
+                        &pending.surface,
+                        [0, 0],
+                        &cp_surface,
+                        [0, 0],
+                        target_size,
+                    )?;
+                    self.checkpoint = Some(CheckpointImage {
+                        surface: cp_surface,
+                        key: prefix_key,
+                        split: pending.split,
+                    });
+                    pending.checkpoint_saved = true;
+                }
+            }
+        }
+
+        if pending.next_cmd < commands.len() {
+            self.pending = Some(pending);
+            self.telemetry
+                .progressive_slices
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.refining.store(true, Ordering::Release);
+            let _ = self.blit_fallback(context, frame, camera, canvas, rect)?;
+            return Ok(());
+        }
+
+        // Completed offscreen render: promote `pending.surface` into `self.base`.
+        self.telemetry.refining.store(false, Ordering::Release);
+        let surface = pending.surface;
+        let from_checkpoint = pending.from_checkpoint;
 
         let keep_overview = covers_bounds(
             camera,
@@ -421,18 +973,25 @@ impl BoardCache {
             });
         }
 
+        let blit = self.blit.as_ref().context("GPU_BOARD_BLIT_MISSING")?;
         let uniforms = identity_blit_uniforms(context.viewport, rect, target_size);
         context
             .device
             .draw_board_blit(blit, &surface, None, &uniforms, rect)?;
-        self.base = Some(CachedImage {
+        if let Some(old) = self.base.replace(CachedImage {
             surface,
             key,
             camera,
             canvas,
             rect,
-        });
-        self.telemetry.full_renders.fetch_add(1, Ordering::Relaxed);
+        }) {
+            self.spare = Some(old.surface);
+        }
+        if from_checkpoint {
+            self.telemetry.prefix_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.telemetry.full_renders.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -441,10 +1000,50 @@ fn same_camera(a: Camera, b: Camera) -> bool {
     a.center == b.center && a.pixels_per_mm == b.pixels_per_mm && a.flipped == b.flipped
 }
 
-fn has_stipple_patterns(display: &BoardDisplay) -> bool {
-    display.appearance.layers.values().any(|layer| {
-        layer.etch_pattern.is_some() || layer.pin_pattern.is_some() || layer.via_pattern.is_some()
+fn has_visible_stipple_patterns(display: &BoardDisplay) -> bool {
+    display.appearance.layers.iter().any(|(layer, style)| {
+        display.layer_visible(*layer)
+            && (style.etch_pattern.is_some()
+                || style.pin_pattern.is_some()
+                || style.via_pattern.is_some())
     })
+}
+
+fn stipple_shift_aligned(shift_x: i32, shift_y: i32, scale_factor: f32) -> bool {
+    let period_f = 16.0 * scale_factor;
+    let period = period_f.round() as i32;
+    period > 0
+        && (period_f - period as f32).abs() <= 1e-4
+        && shift_x % period == 0
+        && shift_y % period == 0
+}
+
+/// Finds the checkpoint boundary separating lower static layers (drawings + non-active
+/// etch/copper/text) from upper frequently-toggled commands (active etch layer, pins,
+/// vias, and drills). Because `display_rank` promotes active etch above non-active etch
+/// and places pins/vias/drills above all etch, copying this prefix preserves exact Z-order.
+pub(crate) fn checkpoint_split_index(
+    commands: &[(LayerId, DisplayCategory)],
+    active_layer: Option<LayerId>,
+) -> usize {
+    commands
+        .iter()
+        .position(|&(layer, category)| {
+            matches!(
+                category,
+                DisplayCategory::Pin | DisplayCategory::Via | DisplayCategory::Drill
+            ) || (active_layer == Some(layer)
+                && matches!(
+                    category,
+                    DisplayCategory::Zone
+                        | DisplayCategory::ZoneOutline
+                        | DisplayCategory::Trace
+                        | DisplayCategory::BondWire
+                        | DisplayCategory::Placement
+                        | DisplayCategory::Text
+                ))
+        })
+        .unwrap_or(commands.len())
 }
 
 fn resolve_camera(frame: &TraceFrame, width: f32, height: f32) -> anyhow::Result<Camera> {
@@ -745,5 +1344,34 @@ mod tests {
         let v = 50.0 * uv[1] + uv[3];
         assert!((u - 0.6).abs() < 1e-5, "u={u}");
         assert!((v - 0.3).abs() < 1e-5, "v={v}");
+    }
+
+    #[test]
+    fn checkpoint_split_index_separates_non_active_etch_from_active_and_pads_drills() {
+        let cmds = vec![
+            (LayerId(0), DisplayCategory::Drawing),
+            (LayerId(1), DisplayCategory::Zone),
+            (LayerId(1), DisplayCategory::Trace),
+            (LayerId(2), DisplayCategory::Zone),
+            (LayerId(2), DisplayCategory::Trace),
+            (LayerId(1), DisplayCategory::Pin),
+            (LayerId(2), DisplayCategory::Via),
+            (LayerId::UNASSIGNED, DisplayCategory::Drill),
+        ];
+        assert_eq!(checkpoint_split_index(&cmds, Some(LayerId(2))), 3);
+        assert_eq!(checkpoint_split_index(&cmds, None), 5);
+    }
+
+    #[test]
+    fn stipple_shift_aligned_matches_16_logical_pixel_period() {
+        assert!(stipple_shift_aligned(16, -32, 1.0));
+        assert!(!stipple_shift_aligned(15, 0, 1.0));
+        assert!(stipple_shift_aligned(32, 0, 2.0));
+        assert!(!stipple_shift_aligned(16, 0, 2.0));
+        // 16 logical pixels at 1.5x DPI equals exactly 24 physical pixels.
+        assert!(stipple_shift_aligned(24, 0, 1.5));
+        assert!(!stipple_shift_aligned(12, 0, 1.5));
+        // Non-integer physical period (16 * 1.3 = 20.8) cannot be phase-aligned.
+        assert!(!stipple_shift_aligned(21, 0, 1.3));
     }
 }

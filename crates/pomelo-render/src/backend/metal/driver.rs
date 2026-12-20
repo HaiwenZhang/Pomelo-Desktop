@@ -3,8 +3,8 @@ mod solid;
 use super::super::Shader;
 use super::super::common::Rect;
 use super::super::common::driver::{
-    BoardBlitUniforms, Draw, MaterialUniforms, StencilMode, StencilScope, TraceBatchDraw,
-    TraceCompositeUniforms, TracePaintPass,
+    BoardBlitUniforms, Draw, MaterialUniforms, StencilDirtyGrid, StencilMode, StencilScope,
+    TraceBatchDraw, TraceCompositeUniforms, TracePaintPass,
 };
 use super::super::wgsl as shaders;
 use anyhow::{Context as _, ensure};
@@ -105,6 +105,7 @@ pub(crate) struct Device<'a> {
     offscreen: RefCell<Option<OffscreenTarget>>,
     override_opacity: Cell<Option<f32>>,
     clip_override: Cell<Option<Rect>>,
+    stencil_dirty: Cell<StencilDirtyGrid>,
 }
 impl<'a> Device<'a> {
     pub fn new(context: &gpui::MetalPaintContext<'a>) -> Self {
@@ -121,6 +122,7 @@ impl<'a> Device<'a> {
             offscreen: RefCell::new(None),
             override_opacity: Cell::new(None),
             clip_override: Cell::new(None),
+            stencil_dirty: Cell::new(StencilDirtyGrid::all_dirty()),
         }
     }
     pub fn supports_board_cache(&self) -> bool {
@@ -156,8 +158,17 @@ impl<'a> Device<'a> {
         };
         f()
     }
-    fn effective_opacity(&self) -> f32 {
+    pub(crate) fn effective_opacity(&self) -> f32 {
         self.override_opacity.get().unwrap_or(self.opacity)
+    }
+    pub(crate) fn stencil_rect_needs_clear(&self, rect: Rect, viewport: [f32; 2]) -> bool {
+        if self.encoder.borrow().is_none() && self.ensure_encoder().is_err() {
+            return true;
+        }
+        let mut grid = self.stencil_dirty.get();
+        let dirty = grid.check_and_mark(rect, viewport);
+        self.stencil_dirty.set(grid);
+        dirty
     }
     fn compile_library(&self, shader: Shader) -> anyhow::Result<Library> {
         let source = shaders::msl(shader)?;
@@ -402,6 +413,7 @@ impl<'a> Device<'a> {
                     .new_render_command_encoder(pass)
                     .to_owned(),
             );
+            self.stencil_dirty.set(StencilDirtyGrid::clean());
             return Ok(());
         }
         drop(offscreen);
@@ -428,6 +440,7 @@ impl<'a> Device<'a> {
                 .new_render_command_encoder(pass)
                 .to_owned(),
         );
+        self.stencil_dirty.set(StencilDirtyGrid::clean());
         Ok(())
     }
     fn finish(&self) {
@@ -435,6 +448,7 @@ impl<'a> Device<'a> {
             encoder.end_encoding();
         }
         self.encoder_state.set(EncoderState::default());
+        self.stencil_dirty.set(StencilDirtyGrid::all_dirty());
     }
     pub fn trace_union_pipeline(&self) -> anyhow::Result<TraceUnionPipeline> {
         let cov_lib = self.compile_library(Shader::TraceCoverage)?;
