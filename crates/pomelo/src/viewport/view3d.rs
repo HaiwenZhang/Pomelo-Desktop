@@ -431,14 +431,17 @@ impl BoardViewport {
         let set = Arc::clone(self.review.set.objects());
         let groups = self.review.object_colors.clone();
         let v = &mut self.view3d;
-        if let Some(cache) = &v.materials
-            && Arc::ptr_eq(&cache.display, &self.display)
-            && cache.selected == self.selected_target
-            && Arc::ptr_eq(&cache.related, &self.selected_related_objects)
-            && Arc::ptr_eq(&cache.set, &set)
+        let same_non_hover = v.materials.as_ref().is_some_and(|cache| {
+            Arc::ptr_eq(&cache.display, &self.display)
+                && cache.selected == self.selected_target
+                && Arc::ptr_eq(&cache.related, &self.selected_related_objects)
+                && Arc::ptr_eq(&cache.set, &set)
+                && cache.groups.as_ref().map(Arc::as_ptr) == groups.as_ref().map(Arc::as_ptr)
+                && cache.settings == v.settings
+        });
+        if same_non_hover
+            && let Some(cache) = &v.materials
             && cache.hovered == v.hovered
-            && cache.groups.as_ref().map(Arc::as_ptr) == groups.as_ref().map(Arc::as_ptr)
-            && cache.settings == v.settings
         {
             return cache.colors.clone();
         }
@@ -455,22 +458,35 @@ impl BoardViewport {
         } else {
             None
         };
-        let colors = Arc::new(scene.materials(
-            &self.scene,
-            &self.display,
-            &pomelo_render::scene::board3d::MaterialOptions {
-                mode: v.settings.mode,
-                selected,
-                selected_net: net,
-                related: &self.selected_related_objects,
-                secondary: &set,
-                hovered: v.hovered.filter(|_| v.settings.hover_preview),
-                unselected_opacity: v.settings.unselected_opacity,
-                selected_solid: v.settings.selected_solid,
-                show_dielectric: v.settings.show_dielectric,
-                group_colors: groups.as_deref(),
-            },
-        ));
+        let options = pomelo_render::scene::board3d::MaterialOptions {
+            mode: v.settings.mode,
+            selected,
+            selected_net: net,
+            related: &self.selected_related_objects,
+            secondary: &set,
+            hovered: v.hovered.filter(|_| v.settings.hover_preview),
+            unselected_opacity: v.settings.unselected_opacity,
+            selected_solid: v.settings.selected_solid,
+            show_dielectric: v.settings.show_dielectric,
+            group_colors: groups.as_deref(),
+        };
+        let colors = if same_non_hover
+            && let Some(cache) = &v.materials
+            && v.settings.hover_preview
+        {
+            Arc::new(scene.patch_hover_materials(
+                &self.scene,
+                &self.display,
+                &options,
+                cache.hovered,
+                &cache.colors,
+            ))
+        } else if same_non_hover && let Some(cache) = &v.materials {
+            // hover_preview is disabled, so changing hovered leaves materials identical.
+            cache.colors.clone()
+        } else {
+            Arc::new(scene.materials(&self.scene, &self.display, &options))
+        };
         v.materials = Some(MaterialCache {
             display: self.display.clone(),
             selected: self.selected_target,

@@ -634,122 +634,50 @@ impl PreparedBoard3d {
         display: &BoardDisplay,
         options: &MaterialOptions<'_>,
     ) -> Vec<[f32; 4]> {
-        use pomelo_core::display::{CellMode, LayerPrimitive};
-        use pomelo_core::display3d::RenderMode3d;
-        const PRIMARY: [f32; 3] = [1.0, 0.35, 0.05];
-        const SECONDARY: [f32; 3] = [1.0, 0.82, 0.4];
-        const HOVER: [f32; 3] = [0.63, 1.0, 0.85];
-        let colors: BTreeMap<_, _> = board
-            .layers
-            .iter()
-            .map(|l| (l.id, parse_color(&l.color)))
-            .collect();
         let count = self.sources.len() + 1;
-        let mut faces = Vec::with_capacity(count * 2);
-        faces.push([0.0; 4]);
-        let mut edges = Vec::with_capacity(count);
-        edges.push([0.0; 4]);
-        let any_selection = options.selected.is_some()
-            || options.selected_net.is_some()
-            || !options.related.is_empty()
-            || !options.secondary.is_empty();
-        for source in &self.sources {
-            if source.dielectric {
-                const DIELECTRIC: [f32; 3] = [0.36, 0.52, 0.4];
-                let shown = options.show_dielectric;
-                let wire = options.mode == RenderMode3d::Wireframe;
-                let [r, g, b] = DIELECTRIC;
-                faces.push([r, g, b, if shown && !wire { 0.18 } else { 0.0 }]);
-                edges.push([r * 0.8, g * 0.8, b * 0.8, f32::from(shown && wire)]);
-                continue;
-            }
-            let scope: Vec<_> = match source.layers {
-                MemberLayers::Single(l) => vec![l],
-                MemberLayers::Span(a, b) => {
-                    let range = self
-                        .layers
-                        .iter()
-                        .position(|l| *l == a)
-                        .zip(self.layers.iter().position(|l| *l == b));
-                    range.map_or_else(Vec::new, |(a, b)| self.layers[a.min(b)..=a.max(b)].to_vec())
-                }
-                MemberLayers::None => vec![],
-            };
-            let Some(layer) = scope
-                .into_iter()
-                .find(|l| display.object_visible(*l, source.object))
-                .filter(|_| display.net_visible(source.net))
-            else {
-                faces.push([0.0; 4]);
-                edges.push([0.0; 4]);
-                continue;
-            };
-            let (category, kind) = match source.object {
-                SelectedObject::Segment(_) => (DisplayCategory::Trace, LayerPrimitive::Traces),
-                SelectedObject::Pin(_) => (DisplayCategory::Pin, LayerPrimitive::Pads),
-                SelectedObject::Via(_) => (DisplayCategory::Via, LayerPrimitive::Vias),
-                _ => (DisplayCategory::Zone, LayerPrimitive::Copper),
-            };
-            let base = display
-                .appearance
-                .material(layer, category)
-                .unwrap_or_else(|| colors.get(&layer).copied().unwrap_or([0.8, 0.5, 0.15, 1.0]));
-            let mut color = display
-                .appearance
-                .net_material(source.net, category)
-                .map(|c| c.rgba())
-                .unwrap_or_else(|| {
-                    super::colors::copper_color(display.color_mode, base, source.net)
-                });
-            if let Some(&[r, g, b]) = options
-                .group_colors
-                .and_then(|colors| colors.get(&source.object))
-            {
-                color[..3].copy_from_slice(&[r, g, b]);
-            }
-            let alpha = if matches!(source.object, SelectedObject::Zone(_)) {
-                display.copper_opacity
-            } else {
-                display.global_opacity
-            } * display.layer_alpha(layer);
-            let outline = options.mode == RenderMode3d::Wireframe
-                || display.cell_mode(layer, kind) == CellMode::Outline;
-            let mut face = if outline {
-                0.0
-            } else if options.mode == RenderMode3d::Solid {
-                1.0
-            } else {
-                alpha
-            };
-            let mut edge: f32 = if outline { 1.0 } else { 0.0 };
-            let primary = options.selected == Some(source.object)
-                || options.selected_net == Some(source.net)
-                || options.related.contains(&source.object);
-            let secondary = options.secondary.contains(&source.object);
-            if primary || secondary {
-                color[..3].copy_from_slice(if primary { &PRIMARY } else { &SECONDARY });
-                if options.selected_solid {
-                    face = 1.0;
-                }
-                face = face.max(0.6);
-            } else if options.hovered == Some(source.object) {
-                color[..3].copy_from_slice(&HOVER);
-                face = face.max(0.5);
-                edge = edge.max(f32::from(outline));
-            } else if any_selection {
-                face *= options.unselected_opacity;
-                // Lines stay opaque; darken them in proportion instead.
-                let keep = 0.25 + 0.75 * options.unselected_opacity;
-                let rgb = [color[0] * keep, color[1] * keep, color[2] * keep];
-                faces.push([color[0], color[1], color[2], face.clamp(0.0, 1.0)]);
-                edges.push([rgb[0], rgb[1], rgb[2], edge]);
-                continue;
-            }
-            faces.push([color[0], color[1], color[2], face.clamp(0.0, 1.0)]);
-            edges.push([color[0], color[1], color[2], edge]);
+        let mut out = vec![[0.0; 4]; count * 2];
+        let table = MaterialTable::new(&self.layers, board, display, options);
+        let (faces, edges) = out.split_at_mut(count);
+        for (i, source) in self.sources.iter().enumerate() {
+            let (face, edge) = table.eval(source, display, options);
+            faces[i + 1] = face;
+            edges[i + 1] = edge;
         }
-        faces.extend(edges);
-        faces
+        out
+    }
+
+    /// Incrementally update a previously computed material buffer when only
+    /// `options.hovered` changed from `previous_hovered`. Produces output
+    /// bit-identical to [`Self::materials`].
+    pub fn patch_hover_materials(
+        &self,
+        board: &BoardScene,
+        display: &BoardDisplay,
+        options: &MaterialOptions<'_>,
+        previous_hovered: Option<SelectedObject>,
+        previous: &[[f32; 4]],
+    ) -> Vec<[f32; 4]> {
+        let count = self.sources.len() + 1;
+        if previous.len() != count * 2 {
+            return self.materials(board, display, options);
+        }
+        let mut out = previous.to_vec();
+        if previous_hovered == options.hovered {
+            return out;
+        }
+        let table = MaterialTable::new(&self.layers, board, display, options);
+        let (faces, edges) = out.split_at_mut(count);
+        for (i, source) in self.sources.iter().enumerate() {
+            if !source.dielectric
+                && (Some(source.object) == previous_hovered
+                    || Some(source.object) == options.hovered)
+            {
+                let (face, edge) = table.eval(source, display, options);
+                faces[i + 1] = face;
+                edges[i + 1] = edge;
+            }
+        }
+        out
     }
 
     pub fn visible_pages(
@@ -1099,6 +1027,229 @@ impl Builder<'_> {
         self.add_shared(key, meta, |limits| {
             PreparedSolid::prepare_pad(source, z, tolerance, limits, cancel)
         })
+    }
+}
+
+struct LayerStyle {
+    id: LayerId,
+    alpha: f32,
+    visible: [bool; 4],
+    outline: [bool; 4],
+    base: [[f32; 4]; 4],
+}
+
+struct MaterialTable {
+    layers: Vec<LayerStyle>,
+    any_selection: bool,
+    has_hidden_nets: bool,
+    has_net_colors: bool,
+    has_related: bool,
+    has_secondary: bool,
+    has_group_colors: bool,
+    dielectric_face: [f32; 4],
+    dielectric_edge: [f32; 4],
+}
+
+impl MaterialTable {
+    const PRIMARY: [f32; 3] = [1.0, 0.35, 0.05];
+    const SECONDARY: [f32; 3] = [1.0, 0.82, 0.4];
+    const HOVER: [f32; 3] = [0.63, 1.0, 0.85];
+
+    fn new(
+        scene_layers: &[LayerId],
+        board: &BoardScene,
+        display: &BoardDisplay,
+        options: &MaterialOptions<'_>,
+    ) -> Self {
+        use pomelo_core::display::{CellMode, LayerPrimitive};
+        use pomelo_core::display3d::RenderMode3d;
+        const CATS: [(DisplayCategory, LayerPrimitive); 4] = [
+            (DisplayCategory::Trace, LayerPrimitive::Traces),
+            (DisplayCategory::Pin, LayerPrimitive::Pads),
+            (DisplayCategory::Via, LayerPrimitive::Vias),
+            (DisplayCategory::Zone, LayerPrimitive::Copper),
+        ];
+        let mut board_colors: HashMap<LayerId, [f32; 4]> =
+            HashMap::with_capacity(board.layers.len());
+        for l in &board.layers {
+            board_colors.insert(l.id, parse_color(&l.color));
+        }
+        let wire = options.mode == RenderMode3d::Wireframe;
+        let layers = scene_layers
+            .iter()
+            .map(|&id| {
+                let fallback = board_colors
+                    .get(&id)
+                    .copied()
+                    .unwrap_or([0.8, 0.5, 0.15, 1.0]);
+                let mut visible = [false; 4];
+                let mut outline = [false; 4];
+                let mut base = [[0.0; 4]; 4];
+                for (slot, &(category, kind)) in CATS.iter().enumerate() {
+                    visible[slot] = match slot {
+                        0 => display.primitive_visible(id, LayerPrimitive::Traces),
+                        1 => display.primitive_visible(id, LayerPrimitive::Pads),
+                        2 => display.primitive_visible(id, LayerPrimitive::Vias),
+                        _ => {
+                            display.show_copper
+                                && display.primitive_visible(id, LayerPrimitive::Copper)
+                        }
+                    };
+                    outline[slot] = wire || display.cell_mode(id, kind) == CellMode::Outline;
+                    base[slot] = display
+                        .appearance
+                        .material(id, category)
+                        .unwrap_or(fallback);
+                }
+                LayerStyle {
+                    id,
+                    alpha: display.layer_alpha(id),
+                    visible,
+                    outline,
+                    base,
+                }
+            })
+            .collect();
+        const DIELECTRIC: [f32; 3] = [0.36, 0.52, 0.4];
+        let shown = options.show_dielectric;
+        let [r, g, b] = DIELECTRIC;
+        Self {
+            layers,
+            any_selection: options.selected.is_some()
+                || options.selected_net.is_some()
+                || !options.related.is_empty()
+                || !options.secondary.is_empty(),
+            has_hidden_nets: !display.hidden_nets.is_empty(),
+            has_net_colors: !display.appearance.hide_net_colors
+                && !display.appearance.nets.is_empty(),
+            has_related: !options.related.is_empty(),
+            has_secondary: !options.secondary.is_empty(),
+            has_group_colors: options.group_colors.is_some_and(|m| !m.is_empty()),
+            dielectric_face: [r, g, b, if shown && !wire { 0.18 } else { 0.0 }],
+            dielectric_edge: [r * 0.8, g * 0.8, b * 0.8, f32::from(shown && wire)],
+        }
+    }
+
+    #[inline]
+    fn find_layer(&self, id: LayerId) -> Option<usize> {
+        self.layers.iter().position(|l| l.id == id)
+    }
+
+    #[inline]
+    fn eval(
+        &self,
+        source: &Source3d,
+        display: &BoardDisplay,
+        options: &MaterialOptions<'_>,
+    ) -> ([f32; 4], [f32; 4]) {
+        use pomelo_core::display3d::RenderMode3d;
+        if source.dielectric {
+            return (self.dielectric_face, self.dielectric_edge);
+        }
+        if self.has_hidden_nets && !display.net_visible(source.net) {
+            return ([0.0; 4], [0.0; 4]);
+        }
+        let (slot, category, fast_visible) = match source.object {
+            SelectedObject::Segment(_) => (0usize, DisplayCategory::Trace, true),
+            SelectedObject::Pin(_) => (1, DisplayCategory::Pin, true),
+            SelectedObject::Via(_) => (2, DisplayCategory::Via, true),
+            SelectedObject::Zone(_) => (3, DisplayCategory::Zone, true),
+            _ => (3, DisplayCategory::Zone, false),
+        };
+        let style_idx = match source.layers {
+            MemberLayers::Single(l) => self.find_layer(l).filter(|&idx| {
+                if fast_visible {
+                    self.layers[idx].visible[slot]
+                } else {
+                    display.object_visible(l, source.object)
+                }
+            }),
+            MemberLayers::Span(a, b) => {
+                self.find_layer(a)
+                    .zip(self.find_layer(b))
+                    .and_then(|(ia, ib)| {
+                        let lo = ia.min(ib);
+                        let hi = ia.max(ib);
+                        (lo..=hi).find(|&idx| {
+                            if fast_visible {
+                                self.layers[idx].visible[slot]
+                            } else {
+                                display.object_visible(self.layers[idx].id, source.object)
+                            }
+                        })
+                    })
+            }
+            MemberLayers::None => None,
+        };
+        let Some(idx) = style_idx else {
+            return ([0.0; 4], [0.0; 4]);
+        };
+        let style = &self.layers[idx];
+        let base = style.base[slot];
+        let mut color = if self.has_net_colors {
+            display
+                .appearance
+                .net_material(source.net, category)
+                .map(|c| c.rgba())
+                .unwrap_or_else(|| {
+                    super::colors::copper_color(display.color_mode, base, source.net)
+                })
+        } else {
+            super::colors::copper_color(display.color_mode, base, source.net)
+        };
+        if self.has_group_colors
+            && let Some(&[r, g, b]) = options
+                .group_colors
+                .and_then(|colors| colors.get(&source.object))
+        {
+            color[..3].copy_from_slice(&[r, g, b]);
+        }
+        let alpha = if slot == 3 && matches!(source.object, SelectedObject::Zone(_)) {
+            display.copper_opacity
+        } else {
+            display.global_opacity
+        } * style.alpha;
+        let outline = style.outline[slot];
+        let mut face = if outline {
+            0.0
+        } else if options.mode == RenderMode3d::Solid {
+            1.0
+        } else {
+            alpha
+        };
+        let mut edge: f32 = if outline { 1.0 } else { 0.0 };
+        let primary = options.selected == Some(source.object)
+            || options.selected_net == Some(source.net)
+            || (self.has_related && options.related.contains(&source.object));
+        let secondary = self.has_secondary && options.secondary.contains(&source.object);
+        if primary || secondary {
+            color[..3].copy_from_slice(if primary {
+                &Self::PRIMARY
+            } else {
+                &Self::SECONDARY
+            });
+            if options.selected_solid {
+                face = 1.0;
+            }
+            face = face.max(0.6);
+        } else if options.hovered == Some(source.object) {
+            color[..3].copy_from_slice(&Self::HOVER);
+            face = face.max(0.5);
+            edge = edge.max(f32::from(outline));
+        } else if self.any_selection {
+            face *= options.unselected_opacity;
+            // Lines stay opaque; darken them in proportion instead.
+            let keep = 0.25 + 0.75 * options.unselected_opacity;
+            let rgb = [color[0] * keep, color[1] * keep, color[2] * keep];
+            return (
+                [color[0], color[1], color[2], face.clamp(0.0, 1.0)],
+                [rgb[0], rgb[1], rgb[2], edge],
+            );
+        }
+        (
+            [color[0], color[1], color[2], face.clamp(0.0, 1.0)],
+            [color[0], color[1], color[2], edge],
+        )
     }
 }
 

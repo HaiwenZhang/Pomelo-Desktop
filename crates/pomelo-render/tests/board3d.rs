@@ -1611,3 +1611,61 @@ fn small_radius_arcs_enforce_angular_subdivision_and_encode_smooth_wall_normals(
         "expected >= 6 subdivided steps with smooth normals on 45° arc, got {smooth_verts} refs"
     );
 }
+
+#[test]
+fn patch_hover_materials_matches_full_materials_across_transitions() {
+    let input = source();
+    let board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup {
+            dielectric: true,
+            ..PreviewStackup::default()
+        },
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let display = BoardDisplay::default();
+    let mut related = std::collections::BTreeSet::new();
+    let secondary = std::collections::BTreeSet::new();
+    let seg = SelectedObject::Segment(ObjectId(1));
+    let pin = SelectedObject::Pin(ObjectId(2));
+    let via = SelectedObject::Via(ObjectId(3));
+    related.insert(pin);
+
+    for mode in [
+        pomelo_core::display3d::RenderMode3d::Default,
+        pomelo_core::display3d::RenderMode3d::Wireframe,
+        pomelo_core::display3d::RenderMode3d::Solid,
+    ] {
+        let mut prev_hover = None;
+        let base_opts = MaterialOptions {
+            mode,
+            selected: Some(pin),
+            selected_net: None,
+            related: &related,
+            secondary: &secondary,
+            hovered: None,
+            unselected_opacity: 0.35,
+            selected_solid: true,
+            show_dielectric: true,
+            group_colors: None,
+        };
+        let mut current = board.materials(&input, &display, &base_opts);
+        for next_hover in [Some(seg), Some(via), Some(pin), None] {
+            let next_opts = MaterialOptions {
+                hovered: next_hover,
+                ..base_opts
+            };
+            let patched =
+                board.patch_hover_materials(&input, &display, &next_opts, prev_hover, &current);
+            let full = board.materials(&input, &display, &next_opts);
+            assert_eq!(
+                patched, full,
+                "hover patch mismatch for mode={mode:?} {prev_hover:?} -> {next_hover:?}"
+            );
+            current = patched;
+            prev_hover = next_hover;
+        }
+    }
+}
