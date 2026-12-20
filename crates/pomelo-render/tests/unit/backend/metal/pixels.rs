@@ -745,11 +745,13 @@ fn metal_board_cache_reuses_base_on_hover_and_selection_without_redraw() {
     };
     let mut renderer = make_board_renderer();
     let mut frame = synthetic_board_frame(&segments, camera, false);
-    // Warm up progressive uploads (traces -> copper).
+    // Warm up progressive uploads (small board completes in a single frame with rollover).
     let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
     let base_pixels = draw_board_frame(&raw, &queue, &mut renderer, &frame);
-    let full_after_upload = renderer.cache_statistics().full_renders;
-    assert!(full_after_upload >= 1);
+    let stats_after_upload = renderer.cache_statistics();
+    let full_after_upload = stats_after_upload.full_renders;
+    let hits_after_upload = stats_after_upload.base_hits;
+    assert_eq!(full_after_upload, 1);
     assert!(
         near_rgb(sample(&base_pixels, 64, 64), [128, 0, 0]),
         "base trace joint: {:?}",
@@ -761,7 +763,7 @@ fn metal_board_cache_reuses_base_on_hover_and_selection_without_redraw() {
         Some((SelectedObject::Segment(ObjectId(1)), [0.63, 1.0, 0.85, 0.9]));
     let hover_pixels = draw_board_frame(&raw, &queue, &mut renderer, &frame);
     assert_eq!(renderer.cache_statistics().full_renders, full_after_upload);
-    assert_eq!(renderer.cache_statistics().base_hits, 1);
+    assert_eq!(renderer.cache_statistics().base_hits, hits_after_upload + 1);
     assert!(
         sample(&hover_pixels, 40, 54)[1] > 140,
         "hover outline drawn on top of cached base: {:?}",
@@ -778,7 +780,7 @@ fn metal_board_cache_reuses_base_on_hover_and_selection_without_redraw() {
     frame.traces.highlighted_net = Some((NetId(1), [1.0, 1.0, 1.0, 0.9]));
     let select_pixels = draw_board_frame(&raw, &queue, &mut renderer, &frame);
     assert_eq!(renderer.cache_statistics().full_renders, full_after_upload);
-    assert_eq!(renderer.cache_statistics().base_hits, 2);
+    assert_eq!(renderer.cache_statistics().base_hits, hits_after_upload + 2);
     assert!(
         sample(&select_pixels, 64, 54)[0] > 200
             && sample(&select_pixels, 64, 54)[1] > 180

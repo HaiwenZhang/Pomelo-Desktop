@@ -25,6 +25,8 @@ pub(crate) struct CopperDrawOptions<'a> {
 }
 
 pub(crate) const UPLOAD_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+/// Aggregate per-frame GPU upload budget for the main 2D board compositor across all stages.
+pub(crate) const BOARD_UPLOAD_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
 /// Default resident VRAM cap for lazily-loaded board copper layers (512 MiB).
 pub(crate) const DEFAULT_MAX_RESIDENT_COPPER_GPU_BYTES: usize = 512 * 1024 * 1024;
 

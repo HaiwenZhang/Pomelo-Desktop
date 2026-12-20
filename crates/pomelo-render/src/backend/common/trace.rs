@@ -17,7 +17,7 @@ use anyhow::{Context as _, ensure};
 use pomelo_core::interaction::Camera;
 use std::{cell::RefCell, sync::Arc};
 pub(crate) const CHUNK_INSTANCES: usize = 16384;
-pub(crate) const CHUNKS_PER_FRAME: usize = 2;
+pub(crate) const CHUNKS_PER_FRAME: usize = 8;
 const SPATIAL_CHUNK_INSTANCES: usize = 4096;
 
 struct Chunk {

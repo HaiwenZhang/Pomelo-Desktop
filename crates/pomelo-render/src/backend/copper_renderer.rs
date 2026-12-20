@@ -654,52 +654,16 @@ impl NativeGpuRenderer for BoardRenderer {
             .copied()
             .filter(|&layer| frame.display.category_visible(layer, Category::Zone))
             .collect();
-        // Defer copper uploads until this exact trace source is uploaded. Combined application
-        // upload traffic remains <= 4 MiB/frame, including scene revisions and device recovery.
-        let allow_copper_upload = self.traces.is_uploaded(&frame.traces.tracks);
-        let allow_pad_upload = allow_copper_upload
-            && self
-                .copper
-                .is_uploaded_for_layers(&frame.copper, Some(&visible_copper_layers));
-        let allow_custom_upload = allow_pad_upload
-            && frame
-                .pads
-                .as_ref()
-                .is_none_or(|source| self.pads.is_uploaded(source));
-        let allow_custom_outline_upload = allow_custom_upload
-            && frame
-                .pads
-                .as_ref()
-                .and_then(|pads| pads.custom_mesh.as_ref())
-                .is_none_or(|source| self.custom_pads.is_uploaded(source));
         let custom_outline_frame = frame
             .pads
             .as_ref()
             .and_then(|pads| pads.custom_outlines.as_ref())
             .map(|tracks| frame.traces.with_source(Arc::clone(tracks)));
-        let allow_drill_upload = allow_custom_outline_upload
-            && custom_outline_frame
-                .as_ref()
-                .is_none_or(|source| self.custom_outlines.is_uploaded(&source.tracks));
-        let allow_outline_upload = allow_drill_upload
-            && frame
-                .drills
-                .as_ref()
-                .is_none_or(|source| self.drills.is_uploaded(source))
-            && frame
-                .drills
-                .as_ref()
-                .and_then(|s| s.custom_mesh.as_ref())
-                .is_none_or(|source| self.custom_drills.is_uploaded(source));
         let outline_frame = frame.zone_outlines.as_ref().map(|tracks| {
             let mut traces = frame.traces.clone();
             traces.tracks = Arc::clone(tracks);
             traces
         });
-        let allow_drawing_upload = allow_outline_upload
-            && outline_frame
-                .as_ref()
-                .is_none_or(|outline| self.zone_outlines.is_uploaded(&outline.tracks));
         let drawing_frame = frame
             .drawings
             .as_ref()
@@ -712,10 +676,6 @@ impl NativeGpuRenderer for BoardRenderer {
         if drawing_frame.is_none() {
             self.drawings.clear_if_cached();
         }
-        let allow_text_upload = allow_drawing_upload
-            && drawing_frame
-                .as_ref()
-                .is_none_or(|source| self.drawings.is_uploaded(&source.tracks));
         let text_frame = frame
             .texts
             .as_ref()
@@ -773,9 +733,12 @@ impl NativeGpuRenderer for BoardRenderer {
             self.label_owners_cache = None;
             (Arc::new(BTreeSet::new()), Arc::new(BTreeSet::new()))
         };
-        let mut upload_budget = super::copper_pipeline::UPLOAD_BYTES_PER_FRAME;
+        // Roll remaining per-frame upload budget across stages within the same frame so
+        // small/medium boards finish uploading in 1 frame and large boards avoid multi-frame pop-in.
+        let mut upload_budget = super::copper_pipeline::BOARD_UPLOAD_BYTES_PER_FRAME;
         self.traces
             .prepare_with_budget(context, &frame.traces, &mut upload_budget)?;
+        let allow_copper_upload = self.traces.is_uploaded(&frame.traces.tracks);
         let copper_ready = self.copper.prepare_with_budget_for_layers(
             context,
             &frame.copper,
@@ -783,6 +746,10 @@ impl NativeGpuRenderer for BoardRenderer {
             &mut upload_budget,
             Some(&visible_copper_layers),
         )?;
+        let allow_pad_upload = allow_copper_upload
+            && self
+                .copper
+                .is_uploaded_for_layers(&frame.copper, Some(&visible_copper_layers));
         if allow_pad_upload && let Some(pads) = &frame.pads {
             self.pads
                 .prepare_with_budget(context, pads, &mut upload_budget)?;
@@ -791,6 +758,11 @@ impl NativeGpuRenderer for BoardRenderer {
             .pads
             .as_ref()
             .is_some_and(|source| self.pads.has_source(source));
+        let allow_custom_upload = allow_pad_upload
+            && frame
+                .pads
+                .as_ref()
+                .is_none_or(|source| self.pads.is_uploaded(source));
         let custom_source = frame
             .pads
             .as_ref()
@@ -805,6 +777,8 @@ impl NativeGpuRenderer for BoardRenderer {
         } else {
             false
         };
+        let allow_custom_outline_upload = allow_custom_upload
+            && custom_source.is_none_or(|source| self.custom_pads.is_uploaded(source));
         if allow_custom_outline_upload && let Some(source) = &custom_outline_frame {
             self.custom_outlines
                 .prepare_with_budget(context, source, &mut upload_budget)?;
@@ -812,6 +786,10 @@ impl NativeGpuRenderer for BoardRenderer {
         if custom_outline_frame.is_none() {
             self.custom_outlines.clear_if_cached();
         }
+        let allow_drill_upload = allow_custom_outline_upload
+            && custom_outline_frame
+                .as_ref()
+                .is_none_or(|source| self.custom_outlines.is_uploaded(&source.tracks));
         if allow_drill_upload && let Some(drills) = &frame.drills {
             self.drills
                 .prepare_with_budget(context, drills, &mut upload_budget)?;
@@ -828,6 +806,16 @@ impl NativeGpuRenderer for BoardRenderer {
                 self.custom_drills.reset();
                 false
             };
+        let allow_outline_upload = allow_drill_upload
+            && frame
+                .drills
+                .as_ref()
+                .is_none_or(|source| self.drills.is_uploaded(source))
+            && frame
+                .drills
+                .as_ref()
+                .and_then(|s| s.custom_mesh.as_ref())
+                .is_none_or(|source| self.custom_drills.is_uploaded(source));
         if allow_outline_upload && let Some(outline_frame) = &outline_frame {
             self.zone_outlines
                 .prepare_with_budget(context, outline_frame, &mut upload_budget)?;
@@ -835,10 +823,18 @@ impl NativeGpuRenderer for BoardRenderer {
         if outline_frame.is_none() {
             self.zone_outlines.clear_if_cached();
         }
+        let allow_drawing_upload = allow_outline_upload
+            && outline_frame
+                .as_ref()
+                .is_none_or(|outline| self.zone_outlines.is_uploaded(&outline.tracks));
         if allow_drawing_upload && let Some(drawing_frame) = &drawing_frame {
             self.drawings
                 .prepare_with_budget(context, drawing_frame, &mut upload_budget)?;
         }
+        let allow_text_upload = allow_drawing_upload
+            && drawing_frame
+                .as_ref()
+                .is_none_or(|source| self.drawings.is_uploaded(&source.tracks));
         if allow_text_upload && let Some(text_frame) = &text_frame {
             self.texts
                 .prepare_with_budget(context, text_frame, &mut upload_budget)?;
