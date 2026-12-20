@@ -187,10 +187,12 @@ pub fn rasterize(
     let transform = |vertex: &super::Vertex3d, instance: &super::Instance3d| {
         let [tx, ty, c, s] = instance.transform;
         let mut x = vertex.position[0];
-        if instance.owner[1] == 1 {
+        if instance.is_capsule() {
             x += x.signum() * f32::from_bits(instance.owner[2]);
         }
-        let z = request.z_map.apply(f64::from(vertex.position[2])) as f32;
+        let z = request
+            .z_map
+            .apply(f64::from(vertex.position[2] + instance.z_offset())) as f32;
         let local = [
             c * x - s * vertex.position[1],
             s * x + c * vertex.position[1],

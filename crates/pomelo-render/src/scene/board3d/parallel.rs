@@ -314,31 +314,56 @@ impl PreparedBoard3d {
         let mut pages = Vec::new();
         let mut sources = Vec::new();
         let mut parts = Vec::new();
-        reserve(&mut meshes, counts[0])?;
-        reserve(&mut pages, counts[1])?;
         reserve(&mut sources, counts[2])?;
         reserve(&mut parts, counts[3])?;
         let mut warnings = Vec::new();
         reserve(&mut warnings, 128)?;
         let mut warning_count = 0;
         let mut bounds: Option<Bounds3> = None;
+        let mut proto_map: HashMap<[u64; 16], usize> = HashMap::new();
+        let mut shared_buckets: BTreeMap<usize, Vec<(u32, Instance3d)>> = BTreeMap::new();
+        let tile_mm = ((board.bounds.max.x - board.bounds.min.x)
+            .max(board.bounds.max.y - board.bounds.min.y)
+            / 8.0)
+            .clamp(4.0, 64.0);
         for mut scene in results {
             cancel.check().map_err(|e| Builder::error(e.into()))?;
             let source_base = u32::try_from(sources.len())
                 .map_err(|_| Builder::error(SolidError::Invalid("MATERIAL_ID_RANGE")))?;
             u32::try_from(sources.len().saturating_add(scene.sources.len()))
                 .map_err(|_| Builder::error(SolidError::Invalid("MATERIAL_ID_RANGE")))?;
-            let mesh_base = meshes.len();
             let part_base = parts.len();
-            for mesh in &mut scene.meshes {
-                for v in &mut mesh.vertices {
-                    if v.owner != 0 {
-                        v.owner += source_base;
+            let mut mesh_remap = Vec::with_capacity(scene.meshes.len());
+            let mut mesh_is_deduped_shared = Vec::with_capacity(scene.meshes.len());
+            let shared_keys = std::mem::take(&mut scene.shared_keys);
+            for (local_idx, mut mesh) in scene.meshes.into_iter().enumerate() {
+                let key = shared_keys.get(local_idx).copied().flatten();
+                if let Some(k) = key {
+                    if let Some(&existing) = proto_map.get(&k) {
+                        mesh_remap.push(existing);
+                        mesh_is_deduped_shared.push(true);
+                        continue;
                     }
+                    let global_idx = meshes.len();
+                    proto_map.insert(k, global_idx);
+                    meshes.push(mesh);
+                    mesh_remap.push(global_idx);
+                    mesh_is_deduped_shared.push(true);
+                } else {
+                    for v in &mut mesh.vertices {
+                        if v.owner != 0 {
+                            v.owner += source_base;
+                        }
+                    }
+                    let global_idx = meshes.len();
+                    meshes.push(mesh);
+                    mesh_remap.push(global_idx);
+                    mesh_is_deduped_shared.push(false);
                 }
             }
-            for page in &mut scene.pages {
-                page.mesh += mesh_base;
+            for mut page in scene.pages {
+                let local_mesh = page.mesh;
+                let global_mesh = mesh_remap[local_mesh];
                 for id in &mut page.sources {
                     *id += source_base;
                 }
@@ -347,13 +372,26 @@ impl PreparedBoard3d {
                         instance.owner[0] += source_base;
                     }
                 }
+                if mesh_is_deduped_shared[local_mesh] {
+                    let bucket = shared_buckets.entry(global_mesh).or_default();
+                    bucket
+                        .try_reserve(page.instances.len())
+                        .map_err(|_| Builder::error(SolidError::Allocation))?;
+                    bucket.extend(page.sources.into_iter().zip(page.instances));
+                } else {
+                    page.mesh = global_mesh;
+                    pages
+                        .try_reserve(1)
+                        .map_err(|_| Builder::error(SolidError::Allocation))?;
+                    pages.push(page);
+                }
             }
             for source in &mut scene.sources {
                 source.parts.start += part_base;
                 source.parts.end += part_base;
             }
             for part in &mut scene.parts {
-                part.mesh += mesh_base;
+                part.mesh = mesh_remap[part.mesh];
             }
             if !scene.sources.is_empty() {
                 if let Some(b) = &mut bounds {
@@ -365,8 +403,6 @@ impl PreparedBoard3d {
                     bounds = Some(scene.bounds);
                 }
             }
-            meshes.extend(scene.meshes);
-            pages.extend(scene.pages);
             sources.extend(scene.sources);
             parts.extend(scene.parts);
             warning_count += scene.warning_count;
@@ -377,6 +413,88 @@ impl PreparedBoard3d {
                     .take(128usize.saturating_sub(warnings.len())),
             );
         }
+        // Coalesce shared prototype instances across all layers into compact XY-tiled pages.
+        for (mesh, items) in shared_buckets {
+            cancel.check().map_err(|e| Builder::error(e.into()))?;
+            if items.is_empty() {
+                continue;
+            }
+            if items.len() <= 128 {
+                let mut page_bounds: Option<Bounds3> = None;
+                let mut page_sources = Vec::with_capacity(items.len());
+                let mut page_instances = Vec::with_capacity(items.len());
+                for (id, instance) in items {
+                    let b = sources[id as usize - 1].bounds;
+                    if let Some(acc) = &mut page_bounds {
+                        for axis in 0..3 {
+                            acc.min[axis] = acc.min[axis].min(b.min[axis]);
+                            acc.max[axis] = acc.max[axis].max(b.max[axis]);
+                        }
+                    } else {
+                        page_bounds = Some(b);
+                    }
+                    page_sources.push(id);
+                    page_instances.push(instance);
+                }
+                pages
+                    .try_reserve(1)
+                    .map_err(|_| Builder::error(SolidError::Allocation))?;
+                pages.push(Page3d {
+                    mesh,
+                    instances: page_instances,
+                    sources: page_sources,
+                    bounds: page_bounds
+                        .ok_or_else(|| Builder::error(SolidError::Invalid("PAGE_BOUNDS")))?,
+                });
+                continue;
+            }
+            let mut tiles: BTreeMap<[i64; 2], Vec<(u32, Instance3d)>> = BTreeMap::new();
+            for (id, instance) in items {
+                let center = sources[id as usize - 1].bounds.center();
+                let tile = [
+                    (center[0] / tile_mm).floor() as i64,
+                    (center[1] / tile_mm).floor() as i64,
+                ];
+                let bin = tiles.entry(tile).or_default();
+                bin.try_reserve(1)
+                    .map_err(|_| Builder::error(SolidError::Allocation))?;
+                bin.push((id, instance));
+            }
+            for bin in tiles.into_values() {
+                for chunk in bin.chunks(PAGE_INSTANCES) {
+                    let mut page_bounds: Option<Bounds3> = None;
+                    let mut page_sources = Vec::new();
+                    let mut page_instances = Vec::new();
+                    reserve(&mut page_sources, chunk.len())?;
+                    reserve(&mut page_instances, chunk.len())?;
+                    for &(id, instance) in chunk {
+                        let b = sources[id as usize - 1].bounds;
+                        if let Some(acc) = &mut page_bounds {
+                            for axis in 0..3 {
+                                acc.min[axis] = acc.min[axis].min(b.min[axis]);
+                                acc.max[axis] = acc.max[axis].max(b.max[axis]);
+                            }
+                        } else {
+                            page_bounds = Some(b);
+                        }
+                        page_sources.push(id);
+                        page_instances.push(instance);
+                    }
+                    pages
+                        .try_reserve(1)
+                        .map_err(|_| Builder::error(SolidError::Allocation))?;
+                    pages.push(Page3d {
+                        mesh,
+                        instances: page_instances,
+                        sources: page_sources,
+                        bounds: page_bounds
+                            .ok_or_else(|| Builder::error(SolidError::Invalid("PAGE_BOUNDS")))?,
+                    });
+                }
+            }
+        }
+        meshes.shrink_to_fit();
+        pages.shrink_to_fit();
         let source_index =
             spatial::SpatialIndex3d::build(sources.len(), |i| sources[i].bounds, cancel)?;
         let page_index = spatial::SpatialIndex3d::build(pages.len(), |i| pages[i].bounds, cancel)?;
@@ -385,6 +503,7 @@ impl PreparedBoard3d {
             meshes,
             pages,
             parts,
+            shared_keys: Vec::new(),
             source_index,
             page_index,
             sources,

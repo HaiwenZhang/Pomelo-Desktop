@@ -723,6 +723,7 @@ fn extrude_straight_segment(
             net: segment.net,
             placement: PadPlacement::default(),
             extension: 0.0,
+            z_offset: 0.0,
             smooth_round: false,
         },
         bounds,
@@ -1050,6 +1051,7 @@ fn extrude_arc_segment(
             net: segment.net,
             placement: PadPlacement::default(),
             extension: 0.0,
+            z_offset: 0.0,
             smooth_round: false,
         },
         bounds: Bounds3 {

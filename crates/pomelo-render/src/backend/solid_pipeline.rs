@@ -298,6 +298,12 @@ impl SolidPipeline {
                     self.active_mask[i] = true;
                 }
             }
+            self.opaque_batches
+                .sort_unstable_by_key(|&i| frame.scene.pages[i].mesh);
+            self.transparent_batches
+                .sort_unstable_by_key(|&i| frame.scene.pages[i].mesh);
+            self.edge_batches
+                .sort_unstable_by_key(|&i| frame.scene.pages[i].mesh);
             self.material_source = Some(Arc::clone(&frame.materials));
         }
         frame.scene.visible_pages(

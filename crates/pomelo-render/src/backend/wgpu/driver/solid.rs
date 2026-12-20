@@ -443,6 +443,7 @@ impl SolidDriver {
             });
             pass.set_bind_group(0, &geometry, &[]);
             let mut calls = 0;
+            let mut bound_mesh: Option<usize> = None;
             for &id in if transparent {
                 draw.transparent
             } else {
@@ -456,9 +457,12 @@ impl SolidDriver {
                 else {
                     continue;
                 };
-                pass.set_vertex_buffer(0, mesh.vertices.raw.slice(..));
+                if bound_mesh != Some(page.mesh) {
+                    pass.set_vertex_buffer(0, mesh.vertices.raw.slice(..));
+                    pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint16);
+                    bound_mesh = Some(page.mesh);
+                }
                 pass.set_vertex_buffer(1, instances.raw.slice(..));
-                pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint16);
                 pass.draw_indexed(
                     draw.scene.meshes[page.mesh].draw_indices(draw.uniforms.parameters[3]),
                     0,
@@ -469,6 +473,7 @@ impl SolidDriver {
             if !transparent && !draw.edges.is_empty() {
                 pass.set_pipeline(edge_pipeline);
                 pass.set_bind_group(0, &geometry, &[]);
+                let mut bound_mesh: Option<usize> = None;
                 for &id in draw.edges {
                     if !draw.visible[id] {
                         continue;
@@ -479,9 +484,12 @@ impl SolidDriver {
                     else {
                         continue;
                     };
-                    pass.set_vertex_buffer(0, mesh.vertices.raw.slice(..));
+                    if bound_mesh != Some(page.mesh) {
+                        pass.set_vertex_buffer(0, mesh.vertices.raw.slice(..));
+                        pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint16);
+                        bound_mesh = Some(page.mesh);
+                    }
                     pass.set_vertex_buffer(1, instances.raw.slice(..));
-                    pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint16);
                     pass.draw_indexed(
                         draw.scene.meshes[page.mesh].edges.clone(),
                         0,

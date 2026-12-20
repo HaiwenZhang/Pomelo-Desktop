@@ -248,7 +248,7 @@ pub(crate) fn verify(
     let mut flat = make();
     for page in &mut flat.pages {
         for instance in &mut page.instances {
-            instance.owner[3] = 0;
+            instance.set_smooth_round(false);
         }
     }
     let flat = Arc::new(flat);

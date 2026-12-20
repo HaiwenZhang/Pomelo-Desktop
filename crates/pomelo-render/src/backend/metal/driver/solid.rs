@@ -468,6 +468,12 @@ impl SolidPipeline {
                     self.active_mask[i] = true;
                 }
             }
+            self.opaque_batches
+                .sort_unstable_by_key(|&i| frame.scene.pages[i].mesh);
+            self.transparent_batches
+                .sort_unstable_by_key(|&i| frame.scene.pages[i].mesh);
+            self.edge_batches
+                .sort_unstable_by_key(|&i| frame.scene.pages[i].mesh);
             self.material_source = Some(Arc::clone(&frame.materials));
         }
         frame.scene.visible_pages(
@@ -549,6 +555,7 @@ impl SolidPipeline {
                 encoder.set_fragment_buffer(3, Some(&material.raw), 0);
                 encoder.set_fragment_bytes(4, size_of_val(&sizes) as u64, sizes.as_ptr().cast());
                 let mut calls = 0;
+                let mut bound_mesh: Option<usize> = None;
                 for &i in batches {
                     let b = &frame.scene.pages[i];
                     if !self.visible_mask[i] {
@@ -558,7 +565,10 @@ impl SolidPipeline {
                     else {
                         continue;
                     };
-                    encoder.set_vertex_buffer(1, Some(&mesh.vertices.raw), 0);
+                    if bound_mesh != Some(b.mesh) {
+                        encoder.set_vertex_buffer(1, Some(&mesh.vertices.raw), 0);
+                        bound_mesh = Some(b.mesh);
+                    }
                     encoder.set_vertex_buffer(2, Some(&instances.raw), 0);
                     calls += 1;
                     let indices = if edges {

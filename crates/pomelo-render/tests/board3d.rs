@@ -924,10 +924,10 @@ fn round_instance_shading_does_not_smooth_rectangular_or_custom_vias() {
                 pomelo_core::selection::MemberLayers::Span(_, _)
             ) {
                 if source.object == SelectedObject::Via(board.vias[0].id) {
-                    assert_eq!(instance.owner[3], 1);
+                    assert!(instance.is_smooth_round());
                     round += 1;
                 } else {
-                    assert_eq!(instance.owner[3], 0);
+                    assert!(!instance.is_smooth_round());
                     flat += 1;
                 }
             }
@@ -1163,7 +1163,7 @@ fn top_face_area_2d(board: &PreparedBoard3d) -> f64 {
         let tri_end = mesh.fine_index_count();
         for inst in &page.instances {
             let [tx, ty, c, s] = inst.transform.map(f64::from);
-            let ext = if inst.owner[1] == 1 {
+            let ext = if inst.is_capsule() {
                 f64::from(f32::from_bits(inst.owner[2]))
             } else {
                 0.0

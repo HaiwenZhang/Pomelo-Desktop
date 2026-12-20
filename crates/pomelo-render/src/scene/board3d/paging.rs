@@ -195,6 +195,7 @@ impl Builder<'_> {
                 net: solid.net,
                 placement: solid.placement,
                 extension: 0.0,
+                z_offset: 0.0,
                 smooth_round: false,
             },
             bounds,
@@ -487,6 +488,7 @@ impl Builder<'_> {
                 self.groups[g].round_lods = mesh.round_lods;
                 self.groups[g].bounds = Some(bounds);
                 self.groups[g].shared = true;
+                self.groups[g].prototype_key = Some(key);
                 self.group_bytes += self.groups[g].allocation_bytes();
             } else {
                 drop(solid);
@@ -534,10 +536,15 @@ impl Builder<'_> {
         let mut bounds = None;
         for p in local.corners() {
             let xy = Point::new(p[0], p[1]).rotate(placement.angle);
-            let p = [xy.x + placement.at.x, xy.y + placement.at.y, p[2]];
+            let p = [
+                xy.x + placement.at.x,
+                xy.y + placement.at.y,
+                p[2] + meta.z_offset,
+            ];
             include(&mut bounds, Bounds3 { min: p, max: p });
         }
         let extension = meta.extension;
+        let z_offset = meta.z_offset;
         let smooth_round = meta.smooth_round;
         let id = self.source(
             meta,
@@ -566,14 +573,10 @@ impl Builder<'_> {
                     .map_or(self.groups[g].indices.len() as u32, |lod| lod.indices.start),
             });
             self.groups[g].sources.push(id);
+            let flags = u32::from(extension != 0.0) | (u32::from(smooth_round) << 1);
             self.groups[g].instances.push(Instance3d {
                 transform,
-                owner: [
-                    id,
-                    u32::from(extension != 0.0),
-                    extension.to_bits(),
-                    u32::from(smooth_round),
-                ],
+                owner: [id, flags, extension.to_bits(), (z_offset as f32).to_bits()],
             });
             self.group_bytes += self.groups[g].allocation_bytes() - before;
             self.instance_bytes +=
@@ -593,11 +596,17 @@ impl Builder<'_> {
     ) -> Result<PreparedBoard3d, SolidPrepareError> {
         self.remaining()?;
         let mut meshes = Vec::new();
+        let mut shared_keys = Vec::new();
         let mut pages = Vec::new();
         let mut scene_bounds = None;
         meshes
             .try_reserve_exact(self.groups.len())
             .map_err(|_| Self::error(SolidError::Allocation))?;
+        if !build_spatial_index {
+            shared_keys
+                .try_reserve_exact(self.groups.len())
+                .map_err(|_| Self::error(SolidError::Allocation))?;
+        }
         for source in &self.sources {
             include(&mut scene_bounds, source.bounds);
         }
@@ -618,6 +627,9 @@ impl Builder<'_> {
                 prepared.append_edges(group.edge_lines);
             }
             meshes.push(prepared);
+            if !build_spatial_index {
+                shared_keys.push(group.prototype_key);
+            }
             if !group.shared {
                 pages
                     .try_reserve(1)
@@ -628,6 +640,23 @@ impl Builder<'_> {
                     sources: group.sources,
                     bounds: group
                         .bounds
+                        .ok_or_else(|| Self::error(SolidError::Invalid("PAGE_BOUNDS")))?,
+                });
+                continue;
+            }
+            if group.instances.len() <= 128 && !group.instances.is_empty() {
+                let mut bounds = None;
+                for &id in &group.sources {
+                    include(&mut bounds, self.sources[id as usize - 1].bounds);
+                }
+                pages
+                    .try_reserve(1)
+                    .map_err(|_| Self::error(SolidError::Allocation))?;
+                pages.push(Page3d {
+                    mesh,
+                    instances: group.instances,
+                    sources: group.sources,
+                    bounds: bounds
                         .ok_or_else(|| Self::error(SolidError::Invalid("PAGE_BOUNDS")))?,
                 });
                 continue;
@@ -720,6 +749,7 @@ impl Builder<'_> {
             meshes,
             pages,
             parts: self.parts,
+            shared_keys,
             sources: self.sources,
             origin: self.origin,
             bounds: scene_bounds

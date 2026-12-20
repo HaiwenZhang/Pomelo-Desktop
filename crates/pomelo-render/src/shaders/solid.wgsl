@@ -49,16 +49,18 @@ fn transform(v: Vertex) -> Surface {
     let c = v.transform.z;
     let s = v.transform.w;
     var x = v.position.x;
-    if v.instance_owner.y == 1u {
+    if (v.instance_owner.y & 1u) != 0u {
         x += sign(x)*bitcast<f32>(v.instance_owner.z);
     }
-    let local = vec3f(c*x-s*v.position.y,s*x+c*v.position.y,display_z(v.position.z));
+    let z_offset = bitcast<f32>(v.instance_owner.w);
+    let local = vec3f(c*x-s*v.position.y,s*x+c*v.position.y,display_z(v.position.z+z_offset));
     let p = local+vec3f(v.transform.xy,0.0);
     var o: Surface;
     o.position = u.matrix*vec4f(p,1.0);
     // Derivatives are translation invariant. Removing the instance translation
     // makes xy radial for circular prototypes and fits the mode in the spare w.
-    o.lighting_position = vec4f(local,f32(v.instance_owner.w));
+    let smooth_round = f32((v.instance_owner.y & 2u) != 0u);
+    o.lighting_position = vec4f(local,smooth_round);
     o.owner = select(v.owner,v.instance_owner.x,v.instance_owner.x != 0u);
     let sn = vec2f(c*v.normal.x-s*v.normal.y,s*v.normal.x+c*v.normal.y);
     o.smooth_normal = vec4f(sn,v.normal.z,v.normal.w);

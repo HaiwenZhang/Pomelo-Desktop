@@ -74,8 +74,31 @@ impl Vertex3d {
 pub struct Instance3d {
     /// Translation relative to board origin, then cosine/sine of the placement angle.
     pub transform: [f32; 4],
-    /// [source ID, capsule flag, f32 end-extension bits, circular-side shading flag]. Zero ID uses vertex ownership.
+    /// `[source ID, flags (bit 0 = capsule, bit 1 = smooth_round), f32 end-extension bits, f32 z_offset bits]`.
+    /// Zero source ID uses vertex ownership.
     pub owner: [u32; 4],
+}
+impl Instance3d {
+    #[inline]
+    pub fn is_capsule(self) -> bool {
+        (self.owner[1] & 1) != 0
+    }
+    #[inline]
+    pub fn is_smooth_round(self) -> bool {
+        (self.owner[1] & 2) != 0
+    }
+    #[inline]
+    pub fn set_smooth_round(&mut self, smooth: bool) {
+        if smooth {
+            self.owner[1] |= 2;
+        } else {
+            self.owner[1] &= !2;
+        }
+    }
+    #[inline]
+    pub fn z_offset(self) -> f32 {
+        f32::from_bits(self.owner[3])
+    }
 }
 const _: () = assert!(size_of::<Vertex3d>() == 24 && size_of::<Instance3d>() == 32);
 
@@ -192,6 +215,8 @@ pub struct Source3d {
     pub transform: [f32; 4],
     /// Capsule endpoints move by ±extension; rounded ends keep their radius.
     pub extension: f32,
+    /// Model-space Z translation applied to local shared-prototype vertices.
+    pub z_offset: f64,
     /// A display-only dielectric slab: never picked or selected.
     pub dielectric: bool,
 }
@@ -238,6 +263,8 @@ pub struct PreparedBoard3d {
     pub meshes: Vec<Mesh3d>,
     pub pages: Vec<Page3d>,
     pub parts: Vec<SourcePart3d>,
+    /// Transient prototype keys for cross-layer parallel mesh deduplication (empty after merge).
+    shared_keys: Vec<Option<[u64; 16]>>,
     source_index: spatial::SpatialIndex3d,
     page_index: spatial::SpatialIndex3d,
     /// Materials and vertex/instance ownership use one-based indices into this array.
@@ -585,14 +612,16 @@ impl PreparedBoard3d {
                 .and_then(|(a, b)| Some((a, b, *heights.get(&a)?, *heights.get(&b)?)));
             if let Some((a, b, za, zb)) = span {
                 let z = [za[0].min(zb[0]), za[1].max(zb[1])];
+                let thickness = z[1] - z[0];
+                let z_local = [0.0, thickness];
                 let mut key = [0_u64; 16];
                 key[..7].copy_from_slice(&[
                     2,
                     via.drill_shape.width.to_bits(),
                     via.drill_shape.height.to_bits(),
                     preview.plating_mm.to_bits(),
-                    z[0].to_bits(),
-                    z[1].to_bits(),
+                    thickness.to_bits(),
+                    0,
                     u64::from(via.drill_shape.rectangular),
                 ]);
                 key[7] = via
@@ -606,6 +635,7 @@ impl PreparedBoard3d {
                     layers: MemberLayers::Span(a, b),
                     net: via.net,
                     extension: 0.0,
+                    z_offset: z[0],
                     smooth_round: via.drill_shape.custom.is_none()
                         && !via.drill_shape.rectangular
                         && via.drill_shape.width == via.drill_shape.height,
@@ -618,7 +648,7 @@ impl PreparedBoard3d {
                     PreparedSolid::prepare_via_body(
                         via,
                         ViaWallSpan {
-                            z,
+                            z: z_local,
                             layers: [a, b],
                             plating_thickness_mm: preview.plating_mm,
                         },
@@ -929,6 +959,9 @@ impl PreparedBoard3d {
                         let points = triangle.map(|i| {
                             let mut p = mesh.vertices[i as usize].position;
                             p[0] += p[0].signum() * source.extension;
+                            if source.z_offset != 0.0 {
+                                p[2] = (f64::from(p[2]) + source.z_offset) as f32;
+                            }
                             p
                         });
                         if let Some(t) = ray_triangle(origin, direction, points)
@@ -951,6 +984,7 @@ struct Identity {
     net: NetId,
     placement: PadPlacement,
     extension: f32,
+    z_offset: f64,
     smooth_round: bool,
 }
 struct Group {
@@ -960,6 +994,7 @@ struct Group {
     sources: Vec<u32>,
     bounds: Option<Bounds3>,
     shared: bool,
+    prototype_key: Option<[u64; 16]>,
     round_lods: Vec<RoundLod3d>,
     /// Feature edges of static sources, computed per source before tiling so
     /// tile and page seams never read as outlines. Unused for shared prototypes.
@@ -1048,6 +1083,7 @@ impl Builder<'_> {
             sources: vec![],
             bounds: None,
             shared: false,
+            prototype_key: None,
             round_lods: vec![],
             edge_lines: vec![],
         });
@@ -1074,6 +1110,7 @@ impl Builder<'_> {
             bounds,
             transform,
             extension: meta.extension,
+            z_offset: meta.z_offset,
             parts: self.parts.len()..self.parts.len(),
             dielectric: false,
         });
@@ -1101,12 +1138,14 @@ impl Builder<'_> {
         if !extension.is_finite() {
             return Err(Self::error(SolidError::Invalid("INSTANCE_EXTENSION")));
         }
+        let thickness = z[1] - z[0];
+        let z_local = [0.0, thickness];
         let mut key = [0; 16];
         key[..5].copy_from_slice(&[
             3,
             segment.width.to_bits(),
-            z[0].to_bits(),
-            z[1].to_bits(),
+            thickness.to_bits(),
+            0,
             tolerance.to_bits(),
         ]);
         let meta = Identity {
@@ -1122,6 +1161,7 @@ impl Builder<'_> {
                 mirrored: false,
             },
             extension,
+            z_offset: z[0],
             smooth_round: false,
         };
         let cancel = self.cancel;
@@ -1132,7 +1172,7 @@ impl Builder<'_> {
                 b: Point::new(half, 0.0),
                 ..segment.clone()
             };
-            PreparedSolid::prepare_trace(&prototype, z, tolerance, limits, cancel)
+            PreparedSolid::prepare_trace(&prototype, z_local, tolerance, limits, cancel)
         })
     }
 
@@ -1152,6 +1192,8 @@ impl Builder<'_> {
         };
         let d = source.drill.as_ref().unwrap_or(&empty_drill);
         let center = Point::new(-p.offset.x, -p.offset.y).rotate(-source.placement.angle);
+        let thickness = z[1] - z[0];
+        let z_local = [0.0, thickness];
         let key = [
             1,
             u64::from(p.kind.0),
@@ -1175,8 +1217,8 @@ impl Builder<'_> {
             } else {
                 0
             },
-            z[0].to_bits(),
-            z[1].to_bits(),
+            thickness.to_bits(),
+            0,
             u64::from(d.rectangular),
             d.custom
                 .as_ref()
@@ -1190,6 +1232,7 @@ impl Builder<'_> {
                 && matches!(p.kind.0, 2 | 25)
                 && source.drill.is_none(),
             extension: 0.0,
+            z_offset: z[0],
             placement: PadPlacement {
                 at: Point::new(
                     source.placement.at.x + p.offset.x,
@@ -1201,7 +1244,7 @@ impl Builder<'_> {
         };
         let cancel = self.cancel;
         self.add_shared(key, meta, |limits| {
-            PreparedSolid::prepare_pad(source, z, tolerance, limits, cancel)
+            PreparedSolid::prepare_pad(source, z_local, tolerance, limits, cancel)
         })
     }
 }
