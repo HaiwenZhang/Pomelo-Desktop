@@ -22,9 +22,13 @@ fn reserve<T>(out: &mut Vec<T>, count: usize) -> Result<(), SolidPrepareError> {
 fn memory_error(error: &SolidPrepareError) -> bool {
     matches!(
         error,
-        SolidPrepareError::Scene(SolidError::Limit { .. })
+        SolidPrepareError::Scene(SolidError::Limit { .. } | SolidError::Allocation)
             | SolidPrepareError::Geometry {
-                source: SolidError::Limit { .. },
+                source: SolidError::Limit { .. } | SolidError::Allocation,
+                ..
+            }
+            | SolidPrepareError::Curve {
+                source: pomelo_core::geometry::PathError::PointLimit { .. },
                 ..
             }
     )

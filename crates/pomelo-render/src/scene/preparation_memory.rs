@@ -175,26 +175,44 @@ impl PreparationMemory {
         }
     }
 
-    pub fn prepare<T: PreparedGeometry>(
-        &mut self,
-        build: impl FnOnce(usize) -> Result<T, PrepareError>,
-        allocation_bytes: impl FnOnce(&T) -> usize,
-    ) -> Result<T, PrepareError> {
+    pub fn refresh_available(&mut self) -> usize {
         self.system.refresh_memory();
         self.budget.set_limit(adaptive_limit(
             self.budget.used(),
             self.system.total_memory(),
             effective_available_memory(&self.system),
         ));
-        self.prepare_reserved(build, allocation_bytes)
+        self.budget.available()
     }
 
+    pub fn prepare<T: PreparedGeometry>(
+        &mut self,
+        build: impl FnOnce(usize) -> Result<T, PrepareError>,
+        allocation_bytes: impl FnOnce(&T) -> usize,
+    ) -> Result<T, PrepareError> {
+        let allowance = self.refresh_available();
+        self.prepare_bounded(allowance, build, allocation_bytes)
+    }
+
+    #[cfg(test)]
     fn prepare_reserved<T: PreparedGeometry>(
         &mut self,
         build: impl FnOnce(usize) -> Result<T, PrepareError>,
         allocation_bytes: impl FnOnce(&T) -> usize,
     ) -> Result<T, PrepareError> {
         let allowance = self.budget.available();
+        self.prepare_bounded(allowance, build, allocation_bytes)
+    }
+
+    /// Build geometry under an explicit ceiling (e.g., a disjoint parallel share)
+    /// without starving sibling threads sharing the same `MemoryBudget`.
+    pub fn prepare_bounded<T: PreparedGeometry>(
+        &mut self,
+        max_bytes: usize,
+        build: impl FnOnce(usize) -> Result<T, PrepareError>,
+        allocation_bytes: impl FnOnce(&T) -> usize,
+    ) -> Result<T, PrepareError> {
+        let allowance = self.budget.available().min(max_bytes);
         // Hold the grant through construction, including temporary allocations.
         // A failed/cancelled builder automatically returns its whole grant.
         let mut reservation =
