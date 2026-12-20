@@ -30,7 +30,7 @@ impl PlacementDecoder<'_> {
             key,
             &[5],
             ReferenceLocation {
-                offset: FileOffset(offset as u32),
+                offset: FileOffset(offset as u64),
                 field: "Track",
             },
             context,

@@ -19,6 +19,7 @@ struct Out {
     @location(3) @interpolate(flat) arc: vec4f,
     @location(4) @interpolate(flat) flags: vec4u,
     @location(5) @interpolate(flat) tint: vec4f,
+    @location(6) @interpolate(flat) priority: u32,
 }
 
 @vertex
@@ -26,11 +27,11 @@ fn vertex_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u3
     let t = traces[u.batch.x + iid];
     let low = relative(t.bounds_min);
     let high = relative(t.bounds_max);
+    let px = u.viewport.z / u.view.x;
     let limit = u.canvas.zw * 0.5 / u.view.x;
-    let lo = clamp(low.xy + low.zw - vec2f(2.0 * u.viewport.z / u.view.x), - limit, limit);
-    let hi = clamp(high.xy + high.zw + vec2f(2.0 * u.viewport.z / u.view.x), - limit, limit);
+    let lo = clamp(low.xy + low.zw - vec2f(2.0 * px), - limit, limit);
+    let hi = clamp(high.xy + high.zw + vec2f(2.0 * px), - limit, limit);
     var o: Out;
-    o.position = screen_position(u.canvas.xy + u.canvas.zw * 0.5 + mix(lo, hi, quad_corner(vid)) * vec2f(u.view.y, - 1.0) * u.view.x);
     o.a = relative(t.a);
     o.b = relative(t.b);
     o.center = relative(t.center);
@@ -41,8 +42,64 @@ fn vertex_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u3
     if u.view.z != 0.0 && t.ids.w != 0u && (t.flags.w & 4u) == 0u {
         material = vec4f(pcb_net_color(t.ids.w), material.a);
     }
-    o.tint = select(material, u.highlight, selected && (t.flags.w & 4u) == 0u);
-    if t.flags.x == 0u && !any(lo >= hi) && length((o.b.xy + o.b.zw) - (o.a.xy + o.a.zw)) * u.view.x / u.viewport.z > 16384.0 {
+    let is_highlighted = selected && (t.flags.w & 4u) == 0u;
+    o.tint = select(material, u.highlight, is_highlighted);
+    o.priority = select(0u, 1u, is_highlighted || (u.batch.w & 16u) != 0u);
+    if (u.batch.w & 64u) != 0u && o.priority == 0u {
+        o.position = vec4f(-4.0, -4.0, 0.0, 1.0);
+        return o;
+    }
+    let corner = quad_corner(vid);
+    var world_pos = mix(lo, hi, corner);
+    let a_rel = o.a.xy + o.a.zw;
+    let b_rel = o.b.xy + o.b.zw;
+    let seg = b_rel - a_rel;
+    let seg_len = length(seg);
+    let max_coord = max(max(abs(a_rel.x), abs(a_rel.y)), max(abs(b_rel.x), abs(b_rel.y)));
+    if t.flags.x == 0u && !any(lo >= hi) && max_coord <= 65536.0 * px {
+        let width_world = select(bitcast<f32>(t.flags.z), 0.0, (t.flags.w & 4u) != 0u);
+        let r = max(width_world * 0.5, px * 0.65) + 2.5 * px;
+        if seg_len > r * 0.5 {
+            let clip_box = limit + vec2f(r);
+            var t0 = 0.0;
+            var t1 = 1.0;
+            var outside = false;
+            if abs(seg.x) < 1e-20 {
+                if a_rel.x < -clip_box.x || a_rel.x > clip_box.x {
+                    outside = true;
+                }
+            } else {
+                let inv_x = 1.0 / seg.x;
+                let tx0 = (-clip_box.x - a_rel.x) * inv_x;
+                let tx1 = (clip_box.x - a_rel.x) * inv_x;
+                t0 = max(t0, min(tx0, tx1));
+                t1 = min(t1, max(tx0, tx1));
+            }
+            if abs(seg.y) < 1e-20 {
+                if a_rel.y < -clip_box.y || a_rel.y > clip_box.y {
+                    outside = true;
+                }
+            } else {
+                let inv_y = 1.0 / seg.y;
+                let ty0 = (-clip_box.y - a_rel.y) * inv_y;
+                let ty1 = (clip_box.y - a_rel.y) * inv_y;
+                t0 = max(t0, min(ty0, ty1));
+                t1 = min(t1, max(ty0, ty1));
+            }
+            if outside || t0 > t1 {
+                o.position = vec4f(-4.0, -4.0, 0.0, 1.0);
+                return o;
+            }
+            let ca = a_rel + seg * t0;
+            let cb = a_rel + seg * t1;
+            let dir = seg / seg_len;
+            let perp = vec2f(-dir.y, dir.x);
+            let along = mix(ca - dir * r, cb + dir * r, corner.x);
+            world_pos = along + perp * ((corner.y * 2.0 - 1.0) * r);
+        }
+    }
+    o.position = screen_position(u.canvas.xy + u.canvas.zw * 0.5 + world_pos * vec2f(u.view.y, - 1.0) * u.view.x);
+    if t.flags.x == 0u && !any(lo >= hi) && seg_len * u.view.x / u.viewport.z > 16384.0 {
         let dx = ds_add(o.b.xz, - o.a.xz);
         let dy = ds_add(o.b.yw, - o.a.yw);
         let d = vec4f(dx.x, dy.x, dx.y, dy.y);
@@ -57,11 +114,11 @@ fn vertex_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u3
     return o;
 }
 
-fn fragment_color(i: Out) -> vec4f {
+fn trace_sdf(i: Out) -> vec3f {
     if clipped(i.position.xy) {
-        discard;
+        return vec3f(-1.0, 0.0, 0.0);
     }
-    let dynamic_base = (i.flags.w & 128u) != 0u && u.view.w < 0.5 && u.batch.w != 0u;
+    let dynamic_base = (i.flags.w & 128u) != 0u && u.view.w < 0.5 && (u.batch.w & 15u) != 0u;
     let screen = board_position(i.position.xy);
     let a = delta(screen, i.a);
     let b = delta(screen, i.b);
@@ -96,6 +153,17 @@ fn fragment_color(i: Out) -> vec4f {
     let aa = select(px * 0.65, 0.5 / u.view.x, dynamic_base);
     distance -= select(select(max(width * 0.5, px * 0.5), px * 0.65, (i.flags.w & 8u) != 0u), 0.5 / u.view.x, dynamic_base);
     let alpha = 1.0 - smoothstep(- aa, aa, distance);
+    return vec3f(alpha, distance, px);
+}
+
+fn fragment_color(i: Out) -> vec4f {
+    let sdf = trace_sdf(i);
+    if sdf.x < 0.0 {
+        discard;
+    }
+    let alpha = sdf.x;
+    let distance = sdf.y;
+    let px = sdf.z;
     if u.view.w > 0.5 {
         let edge = 1.0 - smoothstep(px * 0.6, px * 1.6, abs(distance));
         let logical = i.position.xy / u.viewport.z;

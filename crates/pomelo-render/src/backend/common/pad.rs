@@ -1,6 +1,7 @@
 //! Portable native pipelines using the common command driver.
 use super::super::{TraceFrame, board};
 use super::Rect;
+use super::color_runs::{ColorOverride, ColorOverrideKey, ColorRuns};
 use super::driver::{Buffer, Draw, Pipeline as GpuPipeline, StencilMode};
 use super::pad_index::PadIndex;
 use super::pad_overlay::OverlayKey;
@@ -10,7 +11,7 @@ use super::trace::{CHUNK_INSTANCES, CHUNKS_PER_FRAME};
 use super::{Device, NativeGpuContext};
 use crate::pads::{PadInstance, PreparedPads};
 use crate::split_position;
-use anyhow::ensure;
+use anyhow::{Context as _, ensure};
 use pomelo_core::selection::{SelectedObject, SelectionTarget};
 use pomelo_core::{interaction::Camera, model::LayerId};
 use std::{cell::RefCell, sync::Arc};
@@ -75,6 +76,7 @@ struct Chunk {
     pad_visibility: RefCell<[Option<Accepted>; 4]>,
     drill_visibility: RefCell<Option<DrillVisibility>>,
     overlay_visibility: RefCell<[Option<(OverlayKey, Accepted)>; 2]>,
+    color_overrides: RefCell<Option<(ColorOverrideKey, ColorRuns)>>,
 }
 impl Chunk {
     fn overlay(
@@ -281,6 +283,7 @@ impl UploadedPads {
                 pad_visibility: RefCell::new([None, None, None, None]),
                 drill_visibility: RefCell::new(None),
                 overlay_visibility: RefCell::new([None, None]),
+                color_overrides: RefCell::new(None),
             });
             self.uploaded += count;
         }
@@ -374,7 +377,7 @@ impl Pipeline {
             [x, dx, y, dy].into_iter().all(f32::is_finite),
             "GPU_PAD_CAMERA_CENTER"
         );
-        let clip = bounds.intersect(&context.content_mask.bounds);
+        let clip = context.clip_bounds();
         let rect = Rect {
             left: clip.origin.x.0.floor().max(0.0) as i32,
             top: clip.origin.y.0.floor().max(0.0) as i32,
@@ -436,7 +439,7 @@ impl Pipeline {
         let legacy = false;
         #[cfg(test)]
         let legacy = cache.legacy_visibility;
-        let uniform_base = !legacy
+        let base_no_transient = !legacy
             && frame.pass == board::OverlayPass::Base
             && frame.highlighted_object.is_none()
             && frame
@@ -447,8 +450,10 @@ impl Pipeline {
                 .highlighted_related_objects
                 .as_ref()
                 .is_none_or(|(objects, _)| objects.is_empty())
-            && frame.hovered_object.is_none()
-            && !frame.has_color_overrides();
+            && frame.hovered_object.is_none();
+        let uniform_base = base_no_transient && !frame.has_color_overrides();
+        let cached_color_overrides =
+            base_no_transient && frame.highlighted_net.is_none() && frame.has_color_overrides();
         let selected_net = overlay_net(frame);
         let overlay_key =
             (!legacy && frame.pass != board::OverlayPass::Base).then(|| OverlayKey::new(frame));
@@ -486,7 +491,10 @@ impl Pipeline {
                 // alternating Pin/Via instances into individual CPU submissions.
                 // Keep the exact CPU path when per-object base colors differ.
                 let shader_visibility = !legacy
-                    && (uniform_base || shader_net.is_some() || cached_overlay.is_some())
+                    && (uniform_base
+                        || cached_color_overrides
+                        || shader_net.is_some()
+                        || cached_overlay.is_some())
                     && matches!(visibility, Visibility::Pads { .. });
                 uniforms.batch[2] &= 1;
                 if shader_visibility
@@ -515,36 +523,20 @@ impl Pipeline {
                     camera.center.y + half_height + padding,
                 ];
                 let mut draw_range = |range: std::ops::Range<usize>| {
-                    let start = range.start + chunk.start;
-                    let end = range.end + chunk.start;
-                    let selected = |index: usize| highlight(frame, &cache.source.analytic[index]);
-                    let mut cursor = start;
-                    while cursor < end {
-                        let start = cursor;
-                        let highlighted = if shader_net.is_some() || cached_overlay.is_some() {
-                            Some(if frame.pass == board::OverlayPass::Selection {
-                                [1.0, 1.0, 1.0, 0.9]
-                            } else {
-                                [0.63, 1.0, 0.85, 0.9]
-                            })
-                        } else if uniform_base {
-                            None
-                        } else {
-                            (cursor < end).then(|| selected(cursor)).flatten()
-                        };
-                        if uniform_base || shader_net.is_some() || cached_overlay.is_some() {
-                            cursor = end;
-                        } else {
-                            while cursor < end && selected(cursor) == highlighted {
-                                cursor += 1;
-                            }
-                        }
-                        let end = cursor;
+                    let mut emit_span = |start: usize,
+                                         end: usize,
+                                         highlighted: Option<[f32; 4]>|
+                     -> anyhow::Result<()> {
                         if start == end {
-                            continue;
+                            return Ok(());
                         }
                         if frame.pass != board::OverlayPass::Base && highlighted.is_none() {
-                            continue;
+                            return Ok(());
+                        }
+                        if frame.pass == board::OverlayPass::Base
+                            && highlighted.is_some_and(|c| c[3] <= 0.0)
+                        {
+                            return Ok(());
                         }
                         // Mode 2 preserves source order in one instanced range and
                         // collapses nonmatching net quads before rasterization.
@@ -591,6 +583,69 @@ impl Pipeline {
                             },
                         )?;
                         draws += 1;
+                        Ok(())
+                    };
+                    if cached_color_overrides {
+                        {
+                            let mut slot = chunk.color_overrides.borrow_mut();
+                            if slot.as_ref().is_none_or(|(key, _)| {
+                                !key.matches(&frame.net_colors, &frame.object_colors)
+                            }) {
+                                let display = frame.net_colors.as_deref();
+                                let obj_colors = frame.object_colors.as_deref();
+                                let runs = ColorRuns::build(chunk.count, |local| {
+                                    let inst = &cache.source.analytic[chunk.start + local];
+                                    ColorOverride::resolve(
+                                        display,
+                                        obj_colors,
+                                        object(inst),
+                                        pomelo_core::model::NetId(inst.ids[2]),
+                                    )
+                                })?;
+                                *slot = Some((
+                                    ColorOverrideKey::new(&frame.net_colors, &frame.object_colors),
+                                    runs,
+                                ));
+                            }
+                        }
+                        let slot = chunk.color_overrides.borrow();
+                        let (_, runs) = slot.as_ref().context("GPU_PAD_COLOR_RUNS_MISSING")?;
+                        return runs.visit(range, |sub, ov| {
+                            if ov == ColorOverride::Hidden {
+                                return Ok(());
+                            }
+                            emit_span(
+                                sub.start + chunk.start,
+                                sub.end + chunk.start,
+                                ov.rgba(frame.opacity),
+                            )
+                        });
+                    }
+                    let start = range.start + chunk.start;
+                    let end = range.end + chunk.start;
+                    let selected = |index: usize| highlight(frame, &cache.source.analytic[index]);
+                    let mut cursor = start;
+                    while cursor < end {
+                        let start = cursor;
+                        let highlighted = if shader_net.is_some() || cached_overlay.is_some() {
+                            Some(if frame.pass == board::OverlayPass::Selection {
+                                [1.0, 1.0, 1.0, 0.9]
+                            } else {
+                                [0.63, 1.0, 0.85, 0.9]
+                            })
+                        } else if uniform_base {
+                            None
+                        } else {
+                            (cursor < end).then(|| selected(cursor)).flatten()
+                        };
+                        if uniform_base || shader_net.is_some() || cached_overlay.is_some() {
+                            cursor = end;
+                        } else {
+                            while cursor < end && selected(cursor) == highlighted {
+                                cursor += 1;
+                            }
+                        }
+                        emit_span(start, cursor, highlighted)?;
                     }
                     Ok(())
                 };

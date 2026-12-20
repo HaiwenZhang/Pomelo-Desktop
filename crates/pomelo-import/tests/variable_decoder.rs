@@ -67,7 +67,7 @@ fn fixture(version: u16, kind: u8, size: usize) -> (Vec<u8>, RecordSpan) {
     (
         bytes,
         RecordSpan {
-            offset: FileOffset(START as u32),
+            offset: FileOffset(START as u64),
             byte_length: size as u32,
             key: RecordKey(key),
             record_type: kind,
@@ -230,6 +230,25 @@ fn fonts_distinguish_spacing_word_positions_capacity_and_used_count() {
             (100, 200, 300, 400, 500)
         );
     }
+}
+
+#[test]
+fn definition_table_code_17_decodes_with_1600_byte_stride() {
+    let (mut bytes, span) = fixture(181, 0x36, 36 + 1600 * 2);
+    put16(&mut bytes, START + 2, 17);
+    put32(&mut bytes, START + 16, 2);
+    put32(&mut bytes, START + 20, 2);
+    put32(&mut bytes, START + 24, 1);
+    let VariableRecord::DefinitionTable(record) = variable(&bytes, &span) else {
+        panic!()
+    };
+    assert_eq!(record.code, 17);
+    assert_eq!(record.num_items, 2);
+    assert_eq!(record.count, 2);
+    assert_eq!(record.last_idx, 1);
+    assert_eq!(record.items_offset, START + 36);
+    assert_eq!(record.stride, 1600);
+    assert!(record.fonts.is_none());
 }
 
 #[test]

@@ -40,6 +40,22 @@ impl sealed::Sealed for crate::drills::PreparedDrills {
 }
 impl PreparedGeometry for crate::drills::PreparedDrills {}
 
+// `sysinfo 0.31` on macOS subtracts `compressor_page_count` from `free + inactive + purgeable`,
+// under-reporting available RAM by several GiB. `total - used` equals `free + inactive` (true
+// immediately reclaimable memory).
+pub(crate) fn effective_available_memory(system: &sysinfo::System) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        system
+            .available_memory()
+            .max(system.total_memory().saturating_sub(system.used_memory()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        system.available_memory()
+    }
+}
+
 // Leave half the physical memory outside this managed pool and a quarter of
 // currently available memory for untracked application/OS work. Missing resource
 // telemetry retains a bounded fallback rather than treating zero as infinite RAM.
@@ -61,13 +77,23 @@ impl PreparationMemory {
         preview: super::board3d::PreviewStackup,
         cancel: &pomelo_core::task::CancellationToken,
     ) -> Result<super::board3d::PreparedBoard3d, super::solid::SolidPrepareError> {
+        self.prepare_board3d_layers(board, preview, None, cancel)
+    }
+
+    pub fn prepare_board3d_layers(
+        &mut self,
+        board: &pomelo_core::model::BoardScene,
+        preview: super::board3d::PreviewStackup,
+        included_layers: Option<&std::collections::BTreeSet<pomelo_core::model::LayerId>>,
+        cancel: &pomelo_core::task::CancellationToken,
+    ) -> Result<super::board3d::PreparedBoard3d, super::solid::SolidPrepareError> {
         use super::{board3d::PreparedBoard3d, solid::SolidPrepareError};
         use pomelo_core::geometry3d::solid::{SolidError, SolidLimits};
         self.system.refresh_memory();
         self.budget.set_limit(adaptive_limit(
             self.budget.used(),
             self.system.total_memory(),
-            self.system.available_memory(),
+            effective_available_memory(&self.system),
         ));
         let allowance = self.budget.available();
         let error = |e: pomelo_core::memory::MemoryLimit| {
@@ -78,15 +104,15 @@ impl PreparationMemory {
             })
         };
         let mut reservation = self.budget.reserve(allowance).map_err(error)?;
-        let mut scene = PreparedBoard3d::preview(
-            board,
-            preview,
-            SolidLimits {
-                max_allocation_bytes: allowance,
-                ..Default::default()
-            },
-            cancel,
-        )?;
+        let limits = SolidLimits {
+            max_allocation_bytes: allowance,
+            ..Default::default()
+        };
+        let mut scene = if let Some(layers) = included_layers {
+            PreparedBoard3d::preview_layers(board, preview, layers, limits, cancel)?
+        } else {
+            PreparedBoard3d::preview(board, preview, limits, cancel)?
+        };
         reservation
             .resize(scene.allocation_bytes())
             .map_err(error)?;
@@ -149,26 +175,44 @@ impl PreparationMemory {
         }
     }
 
+    pub fn refresh_available(&mut self) -> usize {
+        self.system.refresh_memory();
+        self.budget.set_limit(adaptive_limit(
+            self.budget.used(),
+            self.system.total_memory(),
+            effective_available_memory(&self.system),
+        ));
+        self.budget.available()
+    }
+
     pub fn prepare<T: PreparedGeometry>(
         &mut self,
         build: impl FnOnce(usize) -> Result<T, PrepareError>,
         allocation_bytes: impl FnOnce(&T) -> usize,
     ) -> Result<T, PrepareError> {
-        self.system.refresh_memory();
-        self.budget.set_limit(adaptive_limit(
-            self.budget.used(),
-            self.system.total_memory(),
-            self.system.available_memory(),
-        ));
-        self.prepare_reserved(build, allocation_bytes)
+        let allowance = self.refresh_available();
+        self.prepare_bounded(allowance, build, allocation_bytes)
     }
 
+    #[cfg(test)]
     fn prepare_reserved<T: PreparedGeometry>(
         &mut self,
         build: impl FnOnce(usize) -> Result<T, PrepareError>,
         allocation_bytes: impl FnOnce(&T) -> usize,
     ) -> Result<T, PrepareError> {
         let allowance = self.budget.available();
+        self.prepare_bounded(allowance, build, allocation_bytes)
+    }
+
+    /// Build geometry under an explicit ceiling (e.g., a disjoint parallel share)
+    /// without starving sibling threads sharing the same `MemoryBudget`.
+    pub fn prepare_bounded<T: PreparedGeometry>(
+        &mut self,
+        max_bytes: usize,
+        build: impl FnOnce(usize) -> Result<T, PrepareError>,
+        allocation_bytes: impl FnOnce(&T) -> usize,
+    ) -> Result<T, PrepareError> {
+        let allowance = self.budget.available().min(max_bytes);
         // Hold the grant through construction, including temporary allocations.
         // A failed/cancelled builder automatically returns its whole grant.
         let mut reservation =
@@ -214,6 +258,15 @@ mod tests {
         assert_eq!(adaptive_limit(400, 1000, 0), 400);
         assert_eq!(adaptive_limit(600, 1000, 100), 500);
         assert!(adaptive_limit(0, 0, 0) <= 2 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn effective_available_memory_is_bounded_by_total_ram() {
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
+        let avail = effective_available_memory(&system);
+        assert!(avail <= system.total_memory());
+        assert!(avail >= system.available_memory());
     }
 
     #[test]

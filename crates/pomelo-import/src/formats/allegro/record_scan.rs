@@ -343,22 +343,8 @@ fn scan_property(
     }
 }
 
-fn scan_definitions(
-    reader: &mut Reader<'_>,
-    version: u16,
-    offset: usize,
-) -> Result<u32, ImportError> {
-    reader.skip(1)?;
-    let code = reader.u16()?;
-    let key = reader.u32()?;
-    reader.skip(4 + if version >= 172 { 4 } else { 0 })?;
-    let capacity = reader.u32()?;
-    let count = reader.u32()?;
-    reader.skip(8 + if version >= 174 { 4 } else { 0 })?;
-    if capacity > 1_000_000 || count > capacity {
-        return Err(invalid(offset, "DEFINITION_CAPACITY", u64::from(capacity)));
-    }
-    let stride = match code {
+pub(super) fn definition_stride(code: u16, version: u16) -> Option<usize> {
+    Some(match code {
         2 => 88 + if version >= 164 { 12 } else { 0 } + if version >= 172 { 8 } else { 0 },
         3 => (if version >= 172 { 64 } else { 32 }) + if version >= 174 { 4 } else { 0 },
         4 if version < 160 => 20,
@@ -394,9 +380,29 @@ fn scan_definitions(
         13 => 200,
         15 => 20,
         16 => 108 + if version >= 180 { 4 } else { 0 },
+        17 => 1600,
         18 => 1052,
-        _ => return Err(invalid(offset, "DEFINITION_CODE", u64::from(code))),
-    };
+        _ => return None,
+    })
+}
+
+fn scan_definitions(
+    reader: &mut Reader<'_>,
+    version: u16,
+    offset: usize,
+) -> Result<u32, ImportError> {
+    reader.skip(1)?;
+    let code = reader.u16()?;
+    let key = reader.u32()?;
+    reader.skip(4 + if version >= 172 { 4 } else { 0 })?;
+    let capacity = reader.u32()?;
+    let count = reader.u32()?;
+    reader.skip(8 + if version >= 174 { 4 } else { 0 })?;
+    if capacity > 1_000_000 || count > capacity {
+        return Err(invalid(offset, "DEFINITION_CAPACITY", u64::from(capacity)));
+    }
+    let stride = definition_stride(code, version)
+        .ok_or_else(|| invalid(offset, "DEFINITION_CODE", u64::from(code)))?;
     skip_entries(reader, capacity as usize, stride)?;
     Ok(key)
 }

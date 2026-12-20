@@ -30,6 +30,7 @@ pub struct CopperTelemetry {
     curve_cached_bytes: AtomicU64,
     curve_lifetime_uploaded_bytes: AtomicU64,
     curve_revision: AtomicU64,
+    residency_revision: AtomicU64,
 }
 #[derive(Debug, serde::Serialize)]
 pub struct CopperStatistics {
@@ -75,11 +76,21 @@ pub struct CopperRenderer {
     curves: BTreeMap<pomelo_core::model::ObjectId, UploadedCopper>,
     telemetry: Arc<CopperTelemetry>,
     static_shapes_fill_solid: bool,
+    lazy_layers: bool,
+    frame_seq: u64,
+    max_resident_gpu_bytes: usize,
 }
 impl CopperRenderer {
     fn is_uploaded(&self, source: &Arc<PreparedCopper>) -> bool {
+        self.is_uploaded_for_layers(source, None)
+    }
+    fn is_uploaded_for_layers(
+        &self,
+        source: &Arc<PreparedCopper>,
+        visible_layers: Option<&BTreeSet<pomelo_core::model::LayerId>>,
+    ) -> bool {
         self.uploaded.as_ref().is_some_and(|cache| {
-            Arc::ptr_eq(&cache.source, source) && cache.uploaded_bytes() == source.upload_bytes()
+            Arc::ptr_eq(&cache.source, source) && cache.is_uploaded_for_layers(visible_layers)
         })
     }
     pub fn new(telemetry: Arc<CopperTelemetry>) -> Self {
@@ -90,6 +101,16 @@ impl CopperRenderer {
             telemetry,
             // Standalone geometry callers and custom pad meshes retain solid fill.
             static_shapes_fill_solid: true,
+            lazy_layers: false,
+            frame_seq: 0,
+            max_resident_gpu_bytes: usize::MAX,
+        }
+    }
+    pub(super) fn new_lazy(telemetry: Arc<CopperTelemetry>, max_resident_gpu_bytes: usize) -> Self {
+        Self {
+            lazy_layers: true,
+            max_resident_gpu_bytes,
+            ..Self::new(telemetry)
         }
     }
 
@@ -123,6 +144,17 @@ impl CopperRenderer {
         allow_upload: bool,
         budget: &mut usize,
     ) -> anyhow::Result<bool> {
+        self.prepare_with_budget_for_layers(context, source, allow_upload, budget, None)
+    }
+
+    fn prepare_with_budget_for_layers(
+        &mut self,
+        context: &NativeGpuContext<'_>,
+        source: &Arc<PreparedCopper>,
+        allow_upload: bool,
+        budget: &mut usize,
+        visible_layers: Option<&BTreeSet<pomelo_core::model::LayerId>>,
+    ) -> anyhow::Result<bool> {
         let changed = self
             .uploaded
             .as_ref()
@@ -141,23 +173,47 @@ impl CopperRenderer {
                 .store(0, Ordering::Relaxed);
             self.telemetry.uploaded_bytes.store(0, Ordering::Release);
             self.telemetry.visible_zones.store(0, Ordering::Relaxed);
+            self.telemetry
+                .residency_revision
+                .fetch_add(1, Ordering::AcqRel);
             if !allow_upload {
                 return Ok(false);
             }
-            self.uploaded = Some(UploadedCopper::new(Arc::clone(source), &context.device)?);
+            let uploaded = if self.lazy_layers && visible_layers.is_some() {
+                UploadedCopper::new_lazy(Arc::clone(source), &context.device)?
+            } else {
+                UploadedCopper::new(Arc::clone(source), &context.device)?
+            };
+            self.uploaded = Some(uploaded);
             self.telemetry.cache_builds.fetch_add(1, Ordering::Relaxed);
         }
         let cache = self.uploaded.as_mut().context("GPU_COPPER_CACHE_MISSING")?;
         if allow_upload {
-            let before = cache.uploaded_bytes();
-            let result = cache.upload_with_budget(context, budget);
-            self.telemetry
-                .lifetime_uploaded_bytes
-                .fetch_add((cache.uploaded_bytes() - before) as u64, Ordering::Relaxed);
+            self.frame_seq = self.frame_seq.wrapping_add(1);
+            let (uploaded_now, residency_changed) = cache.upload_with_budget_for_layers(
+                context,
+                budget,
+                if self.lazy_layers {
+                    visible_layers
+                } else {
+                    None
+                },
+                self.frame_seq,
+                self.max_resident_gpu_bytes,
+            )?;
+            if uploaded_now > 0 {
+                self.telemetry
+                    .lifetime_uploaded_bytes
+                    .fetch_add(uploaded_now as u64, Ordering::Relaxed);
+            }
             self.telemetry
                 .uploaded_bytes
                 .store(cache.uploaded_bytes() as u64, Ordering::Release);
-            result?;
+            if residency_changed {
+                self.telemetry
+                    .residency_revision
+                    .fetch_add(1, Ordering::AcqRel);
+            }
         }
         if source.index_count() == 0 {
             return Ok(false);
@@ -366,7 +422,27 @@ pub struct BoardFrame {
     pub copper_opacity: f32,
     /// Back-to-front ordering. Unknown source layers are appended deterministically.
     pub layer_order: Arc<Vec<pomelo_core::model::LayerId>>,
+    /// True during active camera motion; allows pan-strip shifting and overview zoom warp.
+    pub navigating: bool,
 }
+struct CachedCommands {
+    display: Arc<pomelo_core::display::BoardDisplay>,
+    layer_order: Arc<Vec<pomelo_core::model::LayerId>>,
+    source_ptrs: [usize; 8],
+    commands: Arc<
+        Vec<(
+            pomelo_core::model::LayerId,
+            pomelo_core::display::DisplayCategory,
+        )>,
+    >,
+}
+
+struct CachedLabelOwners {
+    source: std::sync::Weak<crate::text::msdf::PreparedGlyphs>,
+    placements: Arc<BTreeSet<pomelo_core::model::ObjectId>>,
+    zones: Arc<BTreeSet<pomelo_core::model::ObjectId>>,
+}
+
 pub struct BoardRenderer {
     placement_outlines: TraceRenderer,
     placements: CopperRenderer,
@@ -382,6 +458,16 @@ pub struct BoardRenderer {
     custom_outlines: TraceRenderer,
     drills: super::PadRenderer,
     custom_drills: CopperRenderer,
+    cache_telemetry: Arc<super::board_cache::BoardCacheTelemetry>,
+    cache: Option<super::board_cache::BoardCache>,
+    cached_zones: u64,
+    cached_custom_zones: u64,
+    copper_layers_cache: Option<(
+        std::sync::Weak<PreparedCopper>,
+        Vec<pomelo_core::model::LayerId>,
+    )>,
+    label_owners_cache: Option<CachedLabelOwners>,
+    commands_cache: Option<CachedCommands>,
 }
 impl BoardRenderer {
     // Only sampled by the opt-in profiler. Labels, custom pads and outlines have
@@ -415,6 +501,7 @@ impl BoardRenderer {
         drawings: Arc<TraceTelemetry>,
         texts: Arc<TraceTelemetry>,
     ) -> Self {
+        let cache_telemetry = Arc::new(super::board_cache::BoardCacheTelemetry::default());
         Self {
             placements: CopperRenderer::new(Arc::new(CopperTelemetry::default())),
             placement_outlines: TraceRenderer::new(Arc::new(TraceTelemetry::default())),
@@ -424,13 +511,42 @@ impl BoardRenderer {
             traces: TraceRenderer::new(traces),
             drawings: TraceRenderer::new(drawings),
             texts: TraceRenderer::new(texts),
-            copper: CopperRenderer::new(copper),
+            copper: CopperRenderer::new_lazy(
+                copper,
+                super::copper_pipeline::DEFAULT_MAX_RESIDENT_COPPER_GPU_BYTES,
+            ),
             pads: super::PadRenderer::new(pads),
             custom_pads: CopperRenderer::new(custom_pads),
             custom_outlines: TraceRenderer::new(Arc::new(TraceTelemetry::default())),
             drills: super::PadRenderer::new(drills),
             custom_drills: CopperRenderer::new(Arc::new(CopperTelemetry::default())),
+            cache: Some(super::board_cache::BoardCache::new(Arc::clone(
+                &cache_telemetry,
+            ))),
+            cache_telemetry,
+            cached_zones: 0,
+            cached_custom_zones: 0,
+            copper_layers_cache: None,
+            label_owners_cache: None,
+            commands_cache: None,
         }
+    }
+    pub fn cache_statistics(&self) -> super::board_cache::BoardCacheStatistics {
+        self.cache_telemetry.snapshot()
+    }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn set_progressive_budget(&mut self, budget: std::time::Duration) {
+        if let Some(cache) = self.cache.as_mut() {
+            cache.set_progressive_budget(budget);
+        }
+    }
+    pub fn with_cache_telemetry(
+        mut self,
+        telemetry: Arc<super::board_cache::BoardCacheTelemetry>,
+    ) -> Self {
+        self.cache = Some(super::board_cache::BoardCache::new(Arc::clone(&telemetry)));
+        self.cache_telemetry = telemetry;
+        self
     }
     pub fn with_source_stroke_telemetry(mut self, telemetry: Arc<TraceTelemetry>) -> Self {
         self.texts.set_telemetry(telemetry);
@@ -461,8 +577,21 @@ impl BoardRenderer {
     /// Text, labels and optional curve-LOD caches are intentionally outside this proof.
     #[cfg(all(test, target_os = "windows"))]
     pub(super) fn geometry_is_uploaded(&self, frame: &BoardFrame) -> bool {
+        let visible_copper_layers: BTreeSet<pomelo_core::model::LayerId> = frame
+            .copper
+            .batches
+            .iter()
+            .map(|batch| batch.layer)
+            .filter(|&layer| {
+                frame
+                    .display
+                    .category_visible(layer, pomelo_core::display::DisplayCategory::Zone)
+            })
+            .collect();
         self.traces.is_uploaded(&frame.traces.tracks)
-            && self.copper.is_uploaded(&frame.copper)
+            && self
+                .copper
+                .is_uploaded_for_layers(&frame.copper, Some(&visible_copper_layers))
             && frame.pads.as_ref().is_none_or(|source| {
                 self.pads.is_uploaded(source)
                     && source
@@ -506,49 +635,41 @@ impl NativeGpuRenderer for BoardRenderer {
         let mut category_us = [[0u64; 11]; 3];
         let mut category_primary_draw_calls = [[[0u64; 4]; 11]; 3];
         self.copper.static_shapes_fill_solid = frame.display.static_shapes_fill_solid;
-        // Defer copper uploads until this exact trace source is uploaded. Combined application
-        // upload traffic remains <= 4 MiB/frame, including scene revisions and device recovery.
-        let allow_copper_upload = self.traces.is_uploaded(&frame.traces.tracks);
-        let allow_pad_upload = allow_copper_upload && self.copper.is_uploaded(&frame.copper);
-        let allow_custom_upload = allow_pad_upload
-            && frame
-                .pads
-                .as_ref()
-                .is_none_or(|source| self.pads.is_uploaded(source));
-        let allow_custom_outline_upload = allow_custom_upload
-            && frame
-                .pads
-                .as_ref()
-                .and_then(|pads| pads.custom_mesh.as_ref())
-                .is_none_or(|source| self.custom_pads.is_uploaded(source));
+        let copper_layers = match &self.copper_layers_cache {
+            Some((weak, layers))
+                if weak
+                    .upgrade()
+                    .is_some_and(|cached| Arc::ptr_eq(&cached, &frame.copper)) =>
+            {
+                layers.as_slice()
+            }
+            _ => {
+                let mut unique = BTreeSet::new();
+                for batch in &frame.copper.batches {
+                    unique.insert(batch.layer);
+                }
+                let layers: Vec<_> = unique.into_iter().collect();
+                self.copper_layers_cache = Some((Arc::downgrade(&frame.copper), layers));
+                self.copper_layers_cache
+                    .as_ref()
+                    .map_or(&[][..], |(_, layers)| layers.as_slice())
+            }
+        };
+        let visible_copper_layers: BTreeSet<pomelo_core::model::LayerId> = copper_layers
+            .iter()
+            .copied()
+            .filter(|&layer| frame.display.category_visible(layer, Category::Zone))
+            .collect();
         let custom_outline_frame = frame
             .pads
             .as_ref()
             .and_then(|pads| pads.custom_outlines.as_ref())
             .map(|tracks| frame.traces.with_source(Arc::clone(tracks)));
-        let allow_drill_upload = allow_custom_outline_upload
-            && custom_outline_frame
-                .as_ref()
-                .is_none_or(|source| self.custom_outlines.is_uploaded(&source.tracks));
-        let allow_outline_upload = allow_drill_upload
-            && frame
-                .drills
-                .as_ref()
-                .is_none_or(|source| self.drills.is_uploaded(source))
-            && frame
-                .drills
-                .as_ref()
-                .and_then(|s| s.custom_mesh.as_ref())
-                .is_none_or(|source| self.custom_drills.is_uploaded(source));
         let outline_frame = frame.zone_outlines.as_ref().map(|tracks| {
             let mut traces = frame.traces.clone();
             traces.tracks = Arc::clone(tracks);
             traces
         });
-        let allow_drawing_upload = allow_outline_upload
-            && outline_frame
-                .as_ref()
-                .is_none_or(|outline| self.zone_outlines.is_uploaded(&outline.tracks));
         let drawing_frame = frame
             .drawings
             .as_ref()
@@ -561,10 +682,6 @@ impl NativeGpuRenderer for BoardRenderer {
         if drawing_frame.is_none() {
             self.drawings.clear_if_cached();
         }
-        let allow_text_upload = allow_drawing_upload
-            && drawing_frame
-                .as_ref()
-                .is_none_or(|source| self.drawings.is_uploaded(&source.tracks));
         let text_frame = frame
             .texts
             .as_ref()
@@ -588,29 +705,57 @@ impl NativeGpuRenderer for BoardRenderer {
             labels.object_filter = frame.display.object_filter;
             labels
         });
-        let placement_label_owners: BTreeSet<_> = label_frame
-            .iter()
-            .flat_map(|label| &label.tracks.instances)
-            .filter(|glyph| glyph.ids[1] == pomelo_core::display::DisplayCategory::Placement as u32)
-            .map(|glyph| pomelo_core::model::ObjectId(glyph.ids[0]))
-            .collect();
-        // Most zones have no embedded labels. Resolve owners once per frame,
-        // rather than entering stencil and scanning all glyphs for every zone.
-        let zone_label_owners: BTreeSet<_> = label_frame
-            .iter()
-            .flat_map(|label| &label.tracks.instances)
-            .filter(|glyph| glyph.ids[1] == Category::Zone as u32)
-            .map(|glyph| pomelo_core::model::ObjectId(glyph.ids[0]))
-            .collect();
-        let mut upload_budget = super::copper_pipeline::UPLOAD_BYTES_PER_FRAME;
+        // Most zones have no embedded labels. Cache owners per label snapshot
+        // rather than rescanning all glyphs on every hover/pan frame.
+        let (placement_label_owners, zone_label_owners) = if let Some(label_src) = &frame.labels {
+            let hit = self.label_owners_cache.as_ref().is_some_and(|cached| {
+                cached
+                    .source
+                    .upgrade()
+                    .is_some_and(|arc| Arc::ptr_eq(&arc, label_src))
+            });
+            if !hit {
+                let mut placements = BTreeSet::new();
+                let mut zones = BTreeSet::new();
+                for glyph in &label_src.instances {
+                    if glyph.ids[1] == pomelo_core::display::DisplayCategory::Placement as u32 {
+                        placements.insert(pomelo_core::model::ObjectId(glyph.ids[0]));
+                    } else if glyph.ids[1] == Category::Zone as u32 {
+                        zones.insert(pomelo_core::model::ObjectId(glyph.ids[0]));
+                    }
+                }
+                self.label_owners_cache = Some(CachedLabelOwners {
+                    source: Arc::downgrade(label_src),
+                    placements: Arc::new(placements),
+                    zones: Arc::new(zones),
+                });
+            }
+            let cached = self
+                .label_owners_cache
+                .as_ref()
+                .expect("label owners cache populated");
+            (Arc::clone(&cached.placements), Arc::clone(&cached.zones))
+        } else {
+            self.label_owners_cache = None;
+            (Arc::new(BTreeSet::new()), Arc::new(BTreeSet::new()))
+        };
+        // Roll remaining per-frame upload budget across stages within the same frame so
+        // small/medium boards finish uploading in 1 frame and large boards avoid multi-frame pop-in.
+        let mut upload_budget = super::copper_pipeline::BOARD_UPLOAD_BYTES_PER_FRAME;
         self.traces
             .prepare_with_budget(context, &frame.traces, &mut upload_budget)?;
-        let copper_ready = self.copper.prepare_with_budget(
+        let allow_copper_upload = self.traces.is_uploaded(&frame.traces.tracks);
+        let copper_ready = self.copper.prepare_with_budget_for_layers(
             context,
             &frame.copper,
             allow_copper_upload,
             &mut upload_budget,
+            Some(&visible_copper_layers),
         )?;
+        let allow_pad_upload = allow_copper_upload
+            && self
+                .copper
+                .is_uploaded_for_layers(&frame.copper, Some(&visible_copper_layers));
         if allow_pad_upload && let Some(pads) = &frame.pads {
             self.pads
                 .prepare_with_budget(context, pads, &mut upload_budget)?;
@@ -619,6 +764,11 @@ impl NativeGpuRenderer for BoardRenderer {
             .pads
             .as_ref()
             .is_some_and(|source| self.pads.has_source(source));
+        let allow_custom_upload = allow_pad_upload
+            && frame
+                .pads
+                .as_ref()
+                .is_none_or(|source| self.pads.is_uploaded(source));
         let custom_source = frame
             .pads
             .as_ref()
@@ -633,6 +783,8 @@ impl NativeGpuRenderer for BoardRenderer {
         } else {
             false
         };
+        let allow_custom_outline_upload = allow_custom_upload
+            && custom_source.is_none_or(|source| self.custom_pads.is_uploaded(source));
         if allow_custom_outline_upload && let Some(source) = &custom_outline_frame {
             self.custom_outlines
                 .prepare_with_budget(context, source, &mut upload_budget)?;
@@ -640,7 +792,10 @@ impl NativeGpuRenderer for BoardRenderer {
         if custom_outline_frame.is_none() {
             self.custom_outlines.clear_if_cached();
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let allow_drill_upload = allow_custom_outline_upload
+            && custom_outline_frame
+                .as_ref()
+                .is_none_or(|source| self.custom_outlines.is_uploaded(&source.tracks));
         if allow_drill_upload && let Some(drills) = &frame.drills {
             self.drills
                 .prepare_with_budget(context, drills, &mut upload_budget)?;
@@ -657,6 +812,16 @@ impl NativeGpuRenderer for BoardRenderer {
                 self.custom_drills.reset();
                 false
             };
+        let allow_outline_upload = allow_drill_upload
+            && frame
+                .drills
+                .as_ref()
+                .is_none_or(|source| self.drills.is_uploaded(source))
+            && frame
+                .drills
+                .as_ref()
+                .and_then(|s| s.custom_mesh.as_ref())
+                .is_none_or(|source| self.custom_drills.is_uploaded(source));
         if allow_outline_upload && let Some(outline_frame) = &outline_frame {
             self.zone_outlines
                 .prepare_with_budget(context, outline_frame, &mut upload_budget)?;
@@ -664,10 +829,18 @@ impl NativeGpuRenderer for BoardRenderer {
         if outline_frame.is_none() {
             self.zone_outlines.clear_if_cached();
         }
+        let allow_drawing_upload = allow_outline_upload
+            && outline_frame
+                .as_ref()
+                .is_none_or(|outline| self.zone_outlines.is_uploaded(&outline.tracks));
         if allow_drawing_upload && let Some(drawing_frame) = &drawing_frame {
             self.drawings
                 .prepare_with_budget(context, drawing_frame, &mut upload_budget)?;
         }
+        let allow_text_upload = allow_drawing_upload
+            && drawing_frame
+                .as_ref()
+                .is_none_or(|source| self.drawings.is_uploaded(&source.tracks));
         if allow_text_upload && let Some(text_frame) = &text_frame {
             self.texts
                 .prepare_with_budget(context, text_frame, &mut upload_budget)?;
@@ -704,7 +877,6 @@ impl NativeGpuRenderer for BoardRenderer {
             allow_curve_upload,
             &mut upload_budget,
         )?;
-        let mut layers = Vec::new();
         let placement_ready = if frame.display.quickview.is_some()
             && let Some(source) = &frame.placements
         {
@@ -727,63 +899,145 @@ impl NativeGpuRenderer for BoardRenderer {
                 &mut upload_budget,
             )?;
         }
-        for layer in frame
-            .layer_order
-            .iter()
-            .copied()
-            .chain(
-                frame
-                    .traces
-                    .tracks
-                    .batches
-                    .iter()
-                    .filter(|batch| !batch.outline)
-                    .map(|batch| batch.layer),
-            )
-            .chain(frame.copper.batches.iter().map(|batch| batch.layer))
-            .chain(
-                frame
-                    .glyphs
-                    .iter()
-                    .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
-            )
-            .chain(
-                frame
-                    .texts
-                    .iter()
-                    .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
-            )
-            .chain(
-                frame
-                    .drawings
-                    .iter()
-                    .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
-            )
-            .chain(
-                frame
-                    .pads
-                    .iter()
-                    .flat_map(|pads| pads.batches.iter().map(|batch| batch.layer)),
-            )
-            .chain(
-                custom_source
-                    .into_iter()
-                    .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
-            )
-            .chain(
-                custom_outline_frame
-                    .iter()
-                    .flat_map(|frame| frame.tracks.batches.iter().map(|batch| batch.layer)),
-            )
-        {
-            if seen.insert(layer) {
-                layers.push(layer);
+        let source_ptrs = [
+            Arc::as_ptr(&frame.traces.tracks) as usize,
+            Arc::as_ptr(&frame.copper) as usize,
+            frame.glyphs.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize),
+            frame.texts.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize),
+            frame
+                .drawings
+                .as_ref()
+                .map_or(0, |a| Arc::as_ptr(a) as usize),
+            frame.pads.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize),
+            custom_source.map_or(0, |a| Arc::as_ptr(a) as usize),
+            custom_outline_frame
+                .as_ref()
+                .map_or(0, |f| Arc::as_ptr(&f.tracks) as usize),
+        ];
+        let commands = if let Some(cached) = self.commands_cache.as_ref().filter(|c| {
+            c.source_ptrs == source_ptrs
+                && Arc::ptr_eq(&c.layer_order, &frame.layer_order)
+                && Arc::ptr_eq(&c.display, &frame.display)
+        }) {
+            Arc::clone(&cached.commands)
+        } else {
+            let mut layers = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for layer in frame
+                .layer_order
+                .iter()
+                .copied()
+                .chain(
+                    frame
+                        .traces
+                        .tracks
+                        .batches
+                        .iter()
+                        .filter(|batch| !batch.outline)
+                        .map(|batch| batch.layer),
+                )
+                .chain(frame.copper.batches.iter().map(|batch| batch.layer))
+                .chain(
+                    frame
+                        .glyphs
+                        .iter()
+                        .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
+                )
+                .chain(
+                    frame
+                        .texts
+                        .iter()
+                        .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
+                )
+                .chain(
+                    frame
+                        .drawings
+                        .iter()
+                        .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
+                )
+                .chain(
+                    frame
+                        .pads
+                        .iter()
+                        .flat_map(|pads| pads.batches.iter().map(|batch| batch.layer)),
+                )
+                .chain(
+                    custom_source
+                        .into_iter()
+                        .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
+                )
+                .chain(
+                    custom_outline_frame
+                        .iter()
+                        .flat_map(|frame| frame.tracks.batches.iter().map(|batch| batch.layer)),
+                )
+            {
+                if seen.insert(layer) {
+                    layers.push(layer);
+                }
             }
-        }
-        self.copper
-            .telemetry
-            .visible_zones
-            .store(0, Ordering::Relaxed);
+            let mut commands: Vec<_> = layers
+                .iter()
+                .copied()
+                .flat_map(|layer| {
+                    [
+                        Category::Drawing,
+                        Category::Zone,
+                        Category::ZoneOutline,
+                        Category::Trace,
+                        Category::Text,
+                        Category::Placement,
+                        Category::Pin,
+                        Category::Via,
+                    ]
+                    .map(|category| (layer, category))
+                })
+                .collect();
+            commands.push((pomelo_core::model::LayerId::UNASSIGNED, Category::Drill));
+            commands.sort_by_key(|&(layer, category)| frame.display.display_rank(layer, category));
+            let commands = Arc::new(commands);
+            self.commands_cache = Some(CachedCommands {
+                display: Arc::clone(&frame.display),
+                layer_order: Arc::clone(&frame.layer_order),
+                source_ptrs,
+                commands: Arc::clone(&commands),
+            });
+            commands
+        };
+        let upload_sig = [
+            self.traces.statistics().uploaded_instances,
+            self.copper.telemetry.uploaded_bytes.load(Ordering::Acquire),
+            self.copper
+                .telemetry
+                .residency_revision
+                .load(Ordering::Acquire),
+            self.copper
+                .telemetry
+                .curve_uploaded_bytes
+                .load(Ordering::Acquire),
+            self.copper.telemetry.curve_revision.load(Ordering::Acquire),
+            self.pads.statistics().uploaded_instances,
+            self.custom_pads
+                .telemetry
+                .uploaded_bytes
+                .load(Ordering::Acquire),
+            self.custom_outlines.statistics().uploaded_instances,
+            self.drills.statistics().uploaded_instances,
+            self.custom_drills
+                .telemetry
+                .uploaded_bytes
+                .load(Ordering::Acquire),
+            self.zone_outlines.statistics().uploaded_instances,
+            self.drawings.statistics().uploaded_instances,
+            self.texts.statistics().uploaded_instances,
+            self.glyphs.statistics().uploaded_instances,
+            self.labels.statistics().uploaded_instances,
+            self.placements
+                .telemetry
+                .uploaded_bytes
+                .load(Ordering::Acquire),
+            self.placement_outlines.statistics().uploaded_instances,
+        ];
         use super::board::{OverlayPass, TraceScope};
         use pomelo_core::display::{CellMode, DisplayCategory as Category, LayerPrimitive};
         let mut base = frame.traces.base();
@@ -793,50 +1047,46 @@ impl NativeGpuRenderer for BoardRenderer {
         .then(|| Arc::clone(&frame.display));
         base.opacity = frame.display.global_opacity;
         base.object_filter = frame.display.object_filter;
-        let outline_calls = timing.map(|_| self.primary_draw_calls());
-        let outline_started = timing.map(|_| std::time::Instant::now());
-        self.traces
-            .draw_prepared(context, &base, TraceScope::Outline)?;
-        if let (Some(started), Some(before)) = (outline_started, outline_calls) {
-            category_us[0][Category::Outline as usize] = started.elapsed().as_micros() as u64;
-            let after = self.primary_draw_calls();
-            category_primary_draw_calls[0][Category::Outline as usize] =
-                std::array::from_fn(|index| after[index].saturating_sub(before[index]));
-        }
-        let mut commands: Vec<_> = layers
-            .iter()
-            .copied()
-            .flat_map(|layer| {
-                [
-                    Category::Drawing,
-                    Category::Zone,
-                    Category::ZoneOutline,
-                    Category::Trace,
-                    Category::Text,
-                    Category::Placement,
-                    Category::Pin,
-                    Category::Via,
-                ]
-                .map(|category| (layer, category))
-            })
-            .collect();
-        commands.push((pomelo_core::model::LayerId::UNASSIGNED, Category::Drill));
-        commands.sort_by_key(|&(layer, category)| frame.display.display_rank(layer, category));
-        let mut zones = 0;
-        let mut custom_zones = 0;
-        for pass in [
-            OverlayPass::Base,
-            OverlayPass::Selection,
-            OverlayPass::Hover,
-        ] {
-            if !frame.traces.has_overlay(pass) {
-                continue;
+        let mut zones = self.cached_zones;
+        let mut custom_zones = self.cached_custom_zones;
+        let mut run_pass = |this: &mut Self,
+                            pass: OverlayPass,
+                            camera_override: Option<pomelo_core::interaction::Camera>,
+                            slice: super::board_cache::CommandSlice,
+                            zones: &mut u64,
+                            custom_zones: &mut u64|
+         -> anyhow::Result<()> {
+            if pass == OverlayPass::Base && slice.include_outline {
+                let mut base_outline = base.clone();
+                if let Some(cam) = camera_override {
+                    base_outline.camera = Some(cam);
+                }
+                let outline_calls = timing.map(|_| this.primary_draw_calls());
+                let outline_started = timing.map(|_| std::time::Instant::now());
+                this.traces
+                    .draw_prepared(context, &base_outline, TraceScope::Outline)?;
+                if let (Some(started), Some(before)) = (outline_started, outline_calls) {
+                    category_us[0][Category::Outline as usize] +=
+                        started.elapsed().as_micros() as u64;
+                    let after = this.primary_draw_calls();
+                    for index in 0..4 {
+                        category_primary_draw_calls[0][Category::Outline as usize][index] +=
+                            after[index].saturating_sub(before[index]);
+                    }
+                }
+                if camera_override.is_none() {
+                    *zones = 0;
+                    *custom_zones = 0;
+                }
             }
             let mut traces = if pass == OverlayPass::Base {
                 base.clone()
             } else {
                 frame.traces.clone()
             };
+            if let Some(cam) = camera_override {
+                traces.camera = Some(cam);
+            }
             traces.filled = frame.display.filled;
             traces.object_filter = frame.display.object_filter;
             traces.pass = if pass == OverlayPass::Hover
@@ -847,7 +1097,7 @@ impl NativeGpuRenderer for BoardRenderer {
             } else {
                 pass
             };
-            for &(layer, category) in &commands {
+            for &(layer, category) in &commands[slice.start..slice.end] {
                 if category != Category::Drill && !frame.display.category_visible(layer, category) {
                     continue;
                 }
@@ -864,7 +1114,7 @@ impl NativeGpuRenderer for BoardRenderer {
                 } else {
                     1.0
                 };
-                let command_calls = timing.map(|_| self.primary_draw_calls());
+                let command_calls = timing.map(|_| this.primary_draw_calls());
                 let command_started = timing.map(|_| std::time::Instant::now());
                 // Allegro's shapes slider overrides global alpha for shape fill;
                 // ordinary geometry and labels use the independent global value.
@@ -875,19 +1125,24 @@ impl NativeGpuRenderer for BoardRenderer {
                 } else {
                     frame.display.global_opacity * frame.display.layer_alpha(layer)
                 };
-                // Pads and vias drawn as outlines on this layer reuse the unfilled style.
-                traces.filled = frame.display.filled
-                    && match category {
-                        Category::Pin => {
-                            frame.display.cell_mode(layer, LayerPrimitive::Pads)
+                // Pads and vias drawn as outlines on this layer reuse the unfilled style;
+                // traces use screen-space union outlines only when their layer cell is outlined.
+                traces.filled = match category {
+                    Category::Trace => {
+                        frame.display.cell_mode(layer, LayerPrimitive::Traces) != CellMode::Outline
+                    }
+                    Category::Pin => {
+                        frame.display.filled
+                            && frame.display.cell_mode(layer, LayerPrimitive::Pads)
                                 != CellMode::Outline
-                        }
-                        Category::Via => {
-                            frame.display.cell_mode(layer, LayerPrimitive::Vias)
+                    }
+                    Category::Via => {
+                        frame.display.filled
+                            && frame.display.cell_mode(layer, LayerPrimitive::Vias)
                                 != CellMode::Outline
-                        }
-                        _ => true,
-                    };
+                    }
+                    _ => frame.display.filled,
+                };
                 let zone_opacity = frame.copper_opacity
                     * if pass == OverlayPass::Base {
                         frame.display.layer_alpha(layer)
@@ -902,7 +1157,7 @@ impl NativeGpuRenderer for BoardRenderer {
                                 == CellMode::Outline =>
                     {
                         if let Some(source) = &frame.placement_outlines
-                            && self.placement_outlines.is_uploaded(source)
+                            && this.placement_outlines.is_uploaded(source)
                         {
                             let mut outline = traces.with_source(Arc::clone(source));
                             outline.net_colors = None;
@@ -910,7 +1165,7 @@ impl NativeGpuRenderer for BoardRenderer {
                             outline.pattern = None;
                             outline.object_filter = Default::default();
                             outline.material_override = Some([0.85, 0.87, 0.89, 0.6]);
-                            self.placement_outlines.draw_prepared(
+                            this.placement_outlines.draw_prepared(
                                 context,
                                 &outline,
                                 TraceScope::Layer(layer),
@@ -927,18 +1182,22 @@ impl NativeGpuRenderer for BoardRenderer {
                         placement.pattern = None;
                         placement.color_mode = pomelo_core::display::ColorMode::Layer;
                         if let Some(label) = &label_frame
-                            && self.labels.is_uploaded(&label.tracks)
+                            && this.labels.is_uploaded(&label.tracks)
                         {
-                            self.placements.draw_annotated(
+                            let mut label = label.clone();
+                            if let Some(cam) = camera_override {
+                                label.camera = Some(cam);
+                            }
+                            this.placements.draw_annotated(
                                 context,
                                 &placement,
                                 1.0,
                                 layer,
                                 Some(&placement_label_owners),
                                 &mut |batch| {
-                                    self.labels.draw_prepared(
+                                    this.labels.draw_prepared(
                                         context,
-                                        label,
+                                        &label,
                                         TraceScope::Labels(
                                             layer,
                                             Category::Placement,
@@ -948,15 +1207,15 @@ impl NativeGpuRenderer for BoardRenderer {
                                 },
                             )?;
                         } else {
-                            self.placements
+                            this.placements
                                 .draw_prepared(context, &placement, 1.0, Some(layer))?;
                         }
                         if let Some(source) = &frame.placement_outlines
-                            && self.placement_outlines.is_uploaded(source)
+                            && this.placement_outlines.is_uploaded(source)
                         {
                             let mut outline = placement.with_source(Arc::clone(source));
                             outline.material_override = Some([0.85, 0.87, 0.89, 0.3]);
-                            self.placement_outlines.draw_prepared(
+                            this.placement_outlines.draw_prepared(
                                 context,
                                 &outline,
                                 TraceScope::Layer(layer),
@@ -965,12 +1224,12 @@ impl NativeGpuRenderer for BoardRenderer {
                     }
                     Category::Placement if pass != OverlayPass::Base && placement_ready => {
                         if let Some(source) = &frame.placement_outlines
-                            && self.placement_outlines.is_uploaded(source)
+                            && this.placement_outlines.is_uploaded(source)
                         {
                             let mut outline = traces.with_source(Arc::clone(source));
                             outline.pattern = None;
                             outline.object_filter = Default::default();
-                            self.placement_outlines.draw_prepared(
+                            this.placement_outlines.draw_prepared(
                                 context,
                                 &outline,
                                 TraceScope::Layer(layer),
@@ -986,22 +1245,23 @@ impl NativeGpuRenderer for BoardRenderer {
                     {
                         if pass == OverlayPass::Base
                             && let Some(label) = &label_frame
-                            && self.labels.is_uploaded(&label.tracks)
+                            && this.labels.is_uploaded(&label.tracks)
                         {
-                            self.copper.draw_annotated(
+                            let mut label = label.clone();
+                            label.brightness = traces.brightness;
+                            if let Some(cam) = camera_override {
+                                label.camera = Some(cam);
+                            }
+                            this.copper.draw_annotated(
                                 context,
                                 &traces,
                                 zone_opacity,
                                 layer,
                                 Some(&zone_label_owners),
                                 &mut |batch| {
-                                    self.labels.draw_prepared(
+                                    this.labels.draw_prepared(
                                         context,
-                                        &{
-                                            let mut label = label.clone();
-                                            label.brightness = traces.brightness;
-                                            label
-                                        },
+                                        &label,
                                         TraceScope::Labels(
                                             layer,
                                             Category::Zone,
@@ -1011,20 +1271,20 @@ impl NativeGpuRenderer for BoardRenderer {
                                 },
                             )?;
                         } else {
-                            self.copper.draw_prepared(
+                            this.copper.draw_prepared(
                                 context,
                                 &traces,
                                 zone_opacity,
                                 Some(layer),
                             )?;
                         }
-                        if pass == OverlayPass::Base {
-                            zones += self.copper.telemetry.visible_zones.load(Ordering::Relaxed);
+                        if pass == OverlayPass::Base && camera_override.is_none() {
+                            *zones += this.copper.telemetry.visible_zones.load(Ordering::Relaxed);
                         }
                     }
                     Category::ZoneOutline if frame.display.show_copper => {
                         if let Some(source) = &outline_frame
-                            && self.zone_outlines.is_uploaded(&source.tracks)
+                            && this.zone_outlines.is_uploaded(&source.tracks)
                         {
                             let mut outline = traces.clone();
                             outline.tracks = Arc::clone(&source.tracks);
@@ -1033,7 +1293,7 @@ impl NativeGpuRenderer for BoardRenderer {
                             } else {
                                 TraceScope::Layer(layer)
                             };
-                            self.zone_outlines.draw_prepared(context, &outline, scope)?;
+                            this.zone_outlines.draw_prepared(context, &outline, scope)?;
                         }
                     }
                     Category::Trace
@@ -1042,7 +1302,7 @@ impl NativeGpuRenderer for BoardRenderer {
                                 .display
                                 .primitive_visible(layer, LayerPrimitive::Traces) =>
                     {
-                        self.traces
+                        this.traces
                             .draw_prepared(context, &traces, TraceScope::Layer(layer))?;
                     }
                     Category::Pin | Category::Via | Category::Trace => {
@@ -1063,7 +1323,7 @@ impl NativeGpuRenderer for BoardRenderer {
                             continue;
                         }
                         if category == Category::Trace {
-                            self.traces.draw_prepared(
+                            this.traces.draw_prepared(
                                 context,
                                 &traces,
                                 TraceScope::Layer(layer),
@@ -1071,7 +1331,7 @@ impl NativeGpuRenderer for BoardRenderer {
                         }
                         let pin = category != Category::Via;
                         if pads_ready {
-                            self.pads.draw_scoped(
+                            this.pads.draw_scoped(
                                 context,
                                 &traces,
                                 Some(layer),
@@ -1088,15 +1348,15 @@ impl NativeGpuRenderer for BoardRenderer {
                                     pomelo_core::selection::SelectedObject::Pin(_)
                                 ) == pin
                             };
-                            self.custom_pads.draw_filtered(
+                            this.custom_pads.draw_filtered(
                                 context,
                                 &traces,
                                 1.0,
                                 Some(layer),
                                 Some(&visible),
                             )?;
-                            if pass == OverlayPass::Base {
-                                custom_zones += self
+                            if pass == OverlayPass::Base && camera_override.is_none() {
+                                *custom_zones += this
                                     .custom_pads
                                     .telemetry
                                     .visible_zones
@@ -1105,9 +1365,9 @@ impl NativeGpuRenderer for BoardRenderer {
                         }
                         if (!traces.filled || pass != OverlayPass::Base)
                             && let Some(source) = &custom_outline_frame
-                            && self.custom_outlines.is_uploaded(&source.tracks)
+                            && this.custom_outlines.is_uploaded(&source.tracks)
                         {
-                            self.custom_outlines.draw_prepared(
+                            this.custom_outlines.draw_prepared(
                                 context,
                                 &traces.with_source(Arc::clone(&source.tracks)),
                                 TraceScope::Pads(layer, pin),
@@ -1116,9 +1376,9 @@ impl NativeGpuRenderer for BoardRenderer {
                     }
                     Category::Drawing if frame.display.show_drawings => {
                         if let Some(drawing) = &drawing_frame
-                            && self.drawings.is_uploaded(&drawing.tracks)
+                            && this.drawings.is_uploaded(&drawing.tracks)
                         {
-                            self.drawings.draw_prepared(
+                            this.drawings.draw_prepared(
                                 context,
                                 &{
                                     let mut drawing = drawing.clone();
@@ -1128,6 +1388,9 @@ impl NativeGpuRenderer for BoardRenderer {
                                     drawing.brightness = traces.brightness;
                                     drawing.pattern = traces.pattern;
                                     drawing.object_filter = traces.object_filter;
+                                    if let Some(cam) = camera_override {
+                                        drawing.camera = Some(cam);
+                                    }
                                     drawing
                                 },
                                 TraceScope::Layer(layer),
@@ -1136,9 +1399,9 @@ impl NativeGpuRenderer for BoardRenderer {
                     }
                     Category::Text if frame.display.show_texts => {
                         if let Some(glyph) = &glyph_frame
-                            && self.glyphs.is_uploaded(&glyph.tracks)
+                            && this.glyphs.is_uploaded(&glyph.tracks)
                         {
-                            self.glyphs.draw_prepared(
+                            this.glyphs.draw_prepared(
                                 context,
                                 &{
                                     let mut glyph = glyph.clone();
@@ -1148,15 +1411,18 @@ impl NativeGpuRenderer for BoardRenderer {
                                     glyph.brightness = traces.brightness;
                                     glyph.pattern = traces.pattern;
                                     glyph.object_filter = traces.object_filter;
+                                    if let Some(cam) = camera_override {
+                                        glyph.camera = Some(cam);
+                                    }
                                     glyph
                                 },
                                 TraceScope::Layer(layer),
                             )?;
                         }
                         if let Some(text) = &text_frame
-                            && self.texts.is_uploaded(&text.tracks)
+                            && this.texts.is_uploaded(&text.tracks)
                         {
-                            self.texts.draw_prepared(
+                            this.texts.draw_prepared(
                                 context,
                                 &{
                                     let mut text = text.clone();
@@ -1166,6 +1432,9 @@ impl NativeGpuRenderer for BoardRenderer {
                                     text.brightness = traces.brightness;
                                     text.pattern = traces.pattern;
                                     text.object_filter = traces.object_filter;
+                                    if let Some(cam) = camera_override {
+                                        text.camera = Some(cam);
+                                    }
                                     text
                                 },
                                 TraceScope::Layer(layer),
@@ -1175,7 +1444,7 @@ impl NativeGpuRenderer for BoardRenderer {
                     Category::Drill => {
                         if let Some(source) = &frame.drills
                             && (frame.display.show_drills || frame.display.show_backdrills)
-                            && self.drills.has_source(source)
+                            && this.drills.has_source(source)
                         {
                             let mut drill_frame = traces.clone();
                             drill_frame.net_colors = None;
@@ -1183,7 +1452,7 @@ impl NativeGpuRenderer for BoardRenderer {
                             drill_frame.material_override =
                                 Some(traces.material_override.unwrap_or(frame.drill_color));
                             drill_frame.filled = true;
-                            self.drills.draw_scoped(
+                            this.drills.draw_scoped(
                                 context,
                                 &drill_frame,
                                 None,
@@ -1219,7 +1488,7 @@ impl NativeGpuRenderer for BoardRenderer {
                             drill_frame.filled = true;
                             drill_frame.pattern = None;
                             drill_frame.object_filter = Default::default();
-                            self.custom_drills.draw_filtered(
+                            this.custom_drills.draw_filtered(
                                 context,
                                 &drill_frame,
                                 1.0,
@@ -1229,13 +1498,16 @@ impl NativeGpuRenderer for BoardRenderer {
                         }
                         if pass == OverlayPass::Base
                             && let Some(label) = &label_frame
-                            && self.labels.is_uploaded(&label.tracks)
+                            && this.labels.is_uploaded(&label.tracks)
                         {
-                            self.labels.draw_prepared(
+                            this.labels.draw_prepared(
                                 context,
                                 &{
                                     let mut label = label.clone();
                                     label.brightness = traces.brightness;
+                                    if let Some(cam) = camera_override {
+                                        label.camera = Some(cam);
+                                    }
                                     label
                                 },
                                 TraceScope::Labels(layer, Category::Drill, None),
@@ -1247,7 +1519,7 @@ impl NativeGpuRenderer for BoardRenderer {
                 if pass == OverlayPass::Base
                     && matches!(category, Category::Trace | Category::Pin)
                     && let Some(label) = &label_frame
-                    && self.labels.is_uploaded(&label.tracks)
+                    && this.labels.is_uploaded(&label.tracks)
                 {
                     let primitive = if category == Category::Trace {
                         LayerPrimitive::Traces
@@ -1255,11 +1527,14 @@ impl NativeGpuRenderer for BoardRenderer {
                         LayerPrimitive::Pads
                     };
                     if frame.display.primitive_visible(layer, primitive) {
-                        self.labels.draw_prepared(
+                        this.labels.draw_prepared(
                             context,
                             &{
                                 let mut label = label.clone();
                                 label.brightness = traces.brightness;
+                                if let Some(cam) = camera_override {
+                                    label.camera = Some(cam);
+                                }
                                 label
                             },
                             TraceScope::Labels(layer, category, None),
@@ -1270,7 +1545,7 @@ impl NativeGpuRenderer for BoardRenderer {
                     category_us[pass as usize][category as usize] +=
                         started.elapsed().as_micros() as u64;
                     if let Some(before) = command_calls {
-                        let after = self.primary_draw_calls();
+                        let after = this.primary_draw_calls();
                         for index in 0..4 {
                             category_primary_draw_calls[pass as usize][category as usize][index] +=
                                 after[index].saturating_sub(before[index]);
@@ -1278,7 +1553,50 @@ impl NativeGpuRenderer for BoardRenderer {
                     }
                 }
             }
+            Ok(())
+        };
+
+        let mut cache = self.cache.take().unwrap_or_else(|| {
+            super::board_cache::BoardCache::new(Arc::clone(&self.cache_telemetry))
+        });
+        let base_result = cache.draw_base(
+            context,
+            frame,
+            upload_sig,
+            commands.as_slice(),
+            |camera_override, slice| {
+                run_pass(
+                    self,
+                    OverlayPass::Base,
+                    camera_override,
+                    slice,
+                    &mut zones,
+                    &mut custom_zones,
+                )
+            },
+        );
+        self.cache = Some(cache);
+        base_result?;
+        let full_overlay_slice = super::board_cache::CommandSlice {
+            include_outline: false,
+            start: 0,
+            end: commands.len(),
+        };
+        for pass in [OverlayPass::Selection, OverlayPass::Hover] {
+            if !frame.traces.has_overlay(pass) {
+                continue;
+            }
+            run_pass(
+                self,
+                pass,
+                None,
+                full_overlay_slice,
+                &mut zones,
+                &mut custom_zones,
+            )?;
         }
+        self.cached_zones = zones;
+        self.cached_custom_zones = custom_zones;
         self.copper
             .telemetry
             .visible_zones
@@ -1305,6 +1623,7 @@ impl NativeGpuRenderer for BoardRenderer {
                 "drill_stats":self.drills.statistics(),
                 "label_stats":self.labels.statistics(),
                 "copper_stats":self.copper.telemetry.snapshot(),
+                "cache_stats":self.cache_telemetry.snapshot(),
                 "labels": frame.labels.as_ref().map_or(0, |source|source.instances.len()),
             })
         });
@@ -1325,5 +1644,13 @@ impl NativeGpuRenderer for BoardRenderer {
         self.custom_outlines.clear_if_cached();
         self.drills.reset();
         self.custom_drills.reset();
+        if let Some(cache) = self.cache.as_mut() {
+            cache.reset();
+        }
+        self.cached_zones = 0;
+        self.cached_custom_zones = 0;
+        self.copper_layers_cache = None;
+        self.label_owners_cache = None;
+        self.commands_cache = None;
     }
 }

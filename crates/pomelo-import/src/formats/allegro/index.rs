@@ -1,7 +1,7 @@
 //! Compact record boundaries and string lookup, without materializing record ASTs.
 
 use super::{header::BrdHeader, reader::Reader, record_scan::scan_record};
-use crate::{ImportContext, ImportError, ImportOptions, TextEncoding};
+use crate::{ImportContext, ImportError, ImportOptions, TextEncoding, source::BrdSource};
 use pomelo_core::task::{ImportProgress, ImportStage};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 #[serde(transparent)]
 pub struct RecordKey(pub u32);
 
-/// Checked source offset; source/index budgets restrict input to at most u32::MAX bytes.
+/// Checked 64-bit source offset supporting boards larger than 4 GiB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileOffset(pub u32);
+pub struct FileOffset(pub u64);
 
 #[derive(Debug, Clone, Copy)]
 pub struct RecordSpan {
@@ -35,7 +35,11 @@ pub struct IndexLimits {
 impl Default for IndexLimits {
     fn default() -> Self {
         Self {
-            max_index_bytes: 2 * 1024 * 1024 * 1024,
+            max_index_bytes: crate::scaled_memory_budget(
+                2,
+                2 * 1024 * 1024 * 1024,
+                8 * 1024 * 1024 * 1024,
+            ),
             max_text_bytes: 16 * 1024 * 1024,
         }
     }
@@ -48,7 +52,8 @@ pub struct BrdIndex {
     pub object_offset: FileOffset,
     pub end_offset: FileOffset,
     records: Vec<RecordSpan>,
-    by_key: HashMap<RecordKey, u32>,
+    /// Compact sorted `(key, record_index)` lookup table (8 B/entry vs ~32 B for a HashMap).
+    by_key: Vec<(u32, u32)>,
     by_type: Vec<Vec<u32>>,
     accounted_bytes: u64,
 }
@@ -58,14 +63,15 @@ pub struct IndexSummary {
     pub strings: usize,
     pub records: usize,
     pub keyed_records: usize,
-    pub object_offset: u32,
-    pub end_offset: u32,
+    pub object_offset: u64,
+    pub end_offset: u64,
     pub accounted_bytes: u64,
     pub by_type: BTreeMap<String, usize>,
 }
 
 impl BrdIndex {
-    /// Validate every supported record boundary; errors retain source offsets and typed details.
+    /// Validate every supported record boundary from an in-memory slice;
+    /// errors retain source offsets and typed details.
     pub fn read(
         bytes: &[u8],
         options: &ImportOptions,
@@ -78,14 +84,12 @@ impl BrdIndex {
                 text_encoding: TextEncoding::Windows1252,
                 ..options.clone()
             };
-            // Drop the temporary index before the strict pass, keeping peak index memory bounded.
-            // Detection is cancellable but does not publish a premature completion event.
             let sampling_context = ImportContext {
                 cancellation: context.cancellation,
                 progress: &|_| {},
             };
             Self::read_with_reader(
-                bytes,
+                bytes.len() as u64,
                 &sampling_options,
                 limits,
                 &sampling_context,
@@ -98,31 +102,71 @@ impl BrdIndex {
             return Self::read(bytes, &resolved, limits, context);
         }
         let mut reader = Reader::new(bytes, options.text_encoding);
-        Self::read_with_reader(bytes, options, limits, context, &mut reader)
+        Self::read_with_reader(bytes.len() as u64, options, limits, context, &mut reader)
+    }
+
+    /// Validate every supported record boundary from either an in-memory buffer or a paged file.
+    pub fn read_source(
+        source: &BrdSource,
+        options: &ImportOptions,
+        limits: &IndexLimits,
+        context: &ImportContext<'_>,
+    ) -> Result<Self, ImportError> {
+        if let Some(bytes) = source.as_slice() {
+            return Self::read(bytes, options, limits, context);
+        }
+        if matches!(options.text_encoding, TextEncoding::Auto) {
+            let mut reader = Reader::detecting_source(source);
+            let sampling_options = ImportOptions {
+                text_encoding: TextEncoding::Windows1252,
+                ..options.clone()
+            };
+            let sampling_context = ImportContext {
+                cancellation: context.cancellation,
+                progress: &|_| {},
+            };
+            Self::read_with_reader(
+                source.len(),
+                &sampling_options,
+                limits,
+                &sampling_context,
+                &mut reader,
+            )?;
+            let resolved = ImportOptions {
+                text_encoding: reader.detected_encoding(),
+                ..options.clone()
+            };
+            return Self::read_source(source, &resolved, limits, context);
+        }
+        let mut reader = Reader::from_source(source, options.text_encoding);
+        Self::read_with_reader(source.len(), options, limits, context, &mut reader)
     }
 
     fn read_with_reader(
-        bytes: &[u8],
+        source_len: u64,
         options: &ImportOptions,
         limits: &IndexLimits,
         context: &ImportContext<'_>,
         reader: &mut Reader<'_>,
     ) -> Result<Self, ImportError> {
         context.check_cancelled()?;
-        let file_limit = options.max_file_bytes.min(u32::MAX as u64);
-        if bytes.len() as u64 > file_limit {
+        if source_len > options.max_file_bytes {
             return Err(ImportError::ResourceLimit {
-                actual: bytes.len() as u64,
-                limit: file_limit,
+                actual: source_len,
+                limit: options.max_file_bytes,
             });
         }
+        let total_len = usize::try_from(source_len).map_err(|_| ImportError::ResourceLimit {
+            actual: source_len,
+            limit: usize::MAX as u64,
+        })?;
         let header = BrdHeader::read_with_reader(reader)?;
         reader.seek(0x1200)?;
         let mut strings = HashMap::new();
         // Includes per-type Vec headers and growth slack, not just populated elements.
         let mut accounted_bytes = 0_u64;
         reserve_budget(&mut accounted_bytes, 2048, limits)?;
-        let mut progress = Progress::new(context, bytes.len());
+        let mut progress = Progress::new(context, total_len);
         progress.emit(reader.offset(), true)?;
         for _ in 0..header.string_count {
             context.check_cancelled()?;
@@ -142,7 +186,7 @@ impl BrdIndex {
             entry.insert(value);
             progress.emit(reader.offset(), false)?;
         }
-        let object_offset = FileOffset(reader.offset() as u32);
+        let object_offset = FileOffset(reader.offset() as u64);
         let mut index = Self {
             encoding: options.text_encoding,
             header,
@@ -150,11 +194,11 @@ impl BrdIndex {
             object_offset,
             end_offset: object_offset,
             records: Vec::new(),
-            by_key: HashMap::new(),
+            by_key: Vec::new(),
             by_type: (0..=0x3e).map(|_| Vec::new()).collect(),
             accounted_bytes,
         };
-        while reader.offset() < bytes.len() {
+        while reader.offset() < total_len {
             context.check_cancelled()?;
             let offset = reader.offset();
             if !offset.is_multiple_of(4) {
@@ -162,52 +206,42 @@ impl BrdIndex {
             }
             let record_type = reader.record_type(index.header.version)?;
             if record_type == 0 {
-                if index.header.version >= 180 {
-                    let mut next = reader.offset();
-                    while next < bytes.len() && bytes[next] == 0 {
-                        if next.is_multiple_of(64 * 1024) {
-                            progress.emit(next, false)?;
-                        }
-                        next += 1;
-                    }
-                    if next < bytes.len() && next.is_multiple_of(4) && bytes[next] <= 0x3e {
-                        reader.seek(next)?;
-                        continue;
-                    }
+                if index.header.version >= 180
+                    && let Some(next) =
+                        reader.scan_v180_zero_gap(|pos| progress.emit(pos, false))?
+                {
+                    reader.seek(next)?;
+                    continue;
                 }
-                index.end_offset = FileOffset(offset as u32);
-                progress.emit(bytes.len(), true)?;
+                index.end_offset = FileOffset(offset as u64);
+                finalize_key_index(&mut index)?;
+                progress.emit(total_len, true)?;
                 return Ok(index);
             }
             let key = scan_record(reader, record_type, &index.header, limits, context)?;
             let key = RecordKey(key.unwrap_or(0));
-            let entry = if key.0 == 0 {
-                None
-            } else {
-                match index.by_key.entry(key) {
-                    Entry::Occupied(_) => {
-                        return Err(ImportError::DuplicateRecord { key: key.0, offset });
-                    }
-                    Entry::Vacant(entry) => Some(entry),
-                }
-            };
-            // Allow Vec doubling and HashMap load-factor slack for all three indexes.
+            // Allow Vec doubling slack across records, sorted by_key, and by_type indexes.
             reserve_budget(&mut index.accounted_bytes, 96, limits)?;
-            let record_index = index.records.len() as u32;
-            if let Some(entry) = entry {
-                entry.insert(record_index);
+            let record_index =
+                u32::try_from(index.records.len()).map_err(|_| ImportError::IndexLimit {
+                    actual: index.records.len() as u64,
+                    limit: u32::MAX as u64,
+                })?;
+            if key.0 != 0 {
+                index.by_key.push((key.0, record_index));
             }
             index.by_type[usize::from(record_type)].push(record_index);
             index.records.push(RecordSpan {
-                offset: FileOffset(offset as u32),
+                offset: FileOffset(offset as u64),
                 byte_length: (reader.offset() - offset) as u32,
                 key,
                 record_type,
             });
             progress.emit(reader.offset(), false)?;
         }
-        index.end_offset = FileOffset(reader.offset() as u32);
-        progress.emit(bytes.len(), true)?;
+        index.end_offset = FileOffset(reader.offset() as u64);
+        finalize_key_index(&mut index)?;
+        progress.emit(total_len, true)?;
         Ok(index)
     }
 
@@ -216,9 +250,9 @@ impl BrdIndex {
     }
 
     pub fn record(&self, key: RecordKey) -> Option<&RecordSpan> {
-        self.by_key
-            .get(&key)
-            .map(|&index| &self.records[index as usize])
+        let pos = self.by_key.binary_search_by_key(&key.0, |&(k, _)| k).ok()?;
+        let index = self.by_key[pos].1 as usize;
+        self.records.get(index)
     }
 
     pub fn records_of_type(&self, record_type: u8) -> impl Iterator<Item = &RecordSpan> {
@@ -241,19 +275,40 @@ impl BrdIndex {
                 .by_type
                 .iter()
                 .enumerate()
-                .filter(|(_, records)| !records.is_empty())
-                .map(|(kind, records)| (format!("0x{kind:02x}"), records.len()))
+                .filter(|(_, entries)| !entries.is_empty())
+                .map(|(kind, entries)| (format!("0x{kind:02x}"), entries.len()))
                 .collect(),
         }
     }
 }
 
+fn finalize_key_index(index: &mut BrdIndex) -> Result<(), ImportError> {
+    if !index.by_key.is_sorted() {
+        index.by_key.sort_unstable();
+    }
+    let mut earliest_dup: Option<(u32, u32)> = None;
+    for pair in index.by_key.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            let dup_record = pair[1].1;
+            if earliest_dup.is_none_or(|(_, best)| dup_record < best) {
+                earliest_dup = Some((pair[1].0, dup_record));
+            }
+        }
+    }
+    if let Some((key, dup_record)) = earliest_dup {
+        let offset = index.records[dup_record as usize].offset.0 as usize;
+        return Err(ImportError::DuplicateRecord { key, offset });
+    }
+    index.by_key.shrink_to_fit();
+    Ok(())
+}
+
 fn reserve_budget(
     accounted: &mut u64,
-    amount: u64,
+    additional: u64,
     limits: &IndexLimits,
 ) -> Result<(), ImportError> {
-    let actual = accounted.saturating_add(amount);
+    let actual = accounted.saturating_add(additional);
     if actual > limits.max_index_bytes {
         return Err(ImportError::IndexLimit {
             actual,
@@ -264,34 +319,33 @@ fn reserve_budget(
     Ok(())
 }
 
-struct Progress<'a, 'b> {
-    context: &'a ImportContext<'b>,
+struct Progress<'a> {
+    context: &'a ImportContext<'a>,
     total: usize,
     last: Instant,
-    last_checked_offset: usize,
+    steps: u32,
 }
 
-impl<'a, 'b> Progress<'a, 'b> {
-    fn new(context: &'a ImportContext<'b>, total: usize) -> Self {
+impl<'a> Progress<'a> {
+    fn new(context: &'a ImportContext<'a>, total: usize) -> Self {
         Self {
             context,
             total,
             last: Instant::now(),
-            last_checked_offset: 0,
+            steps: 0,
         }
     }
-    fn emit(&mut self, offset: usize, force: bool) -> Result<(), ImportError> {
+
+    fn emit(&mut self, completed: usize, force: bool) -> Result<(), ImportError> {
         self.context.check_cancelled()?;
-        // Cancellation stays per-record. Reading the OS clock for each tiny
-        // record is unnecessary for a progress callback capped at 10 Hz.
-        if !force && offset.saturating_sub(self.last_checked_offset) < 64 * 1024 {
-            return Ok(());
-        }
-        self.last_checked_offset = offset;
-        if force || self.last.elapsed() >= Duration::from_millis(100) {
+        self.steps = self.steps.wrapping_add(1);
+        if force
+            || (self.steps.is_multiple_of(1024)
+                && self.last.elapsed() >= Duration::from_millis(100))
+        {
             (self.context.progress)(ImportProgress {
                 stage: ImportStage::Indexing,
-                completed: offset as u64,
+                completed: completed as u64,
                 total: Some(self.total as u64),
             });
             self.last = Instant::now();

@@ -343,7 +343,7 @@ fn legacy_pin_number_has_three_link_words_after_the_inline_name() {
     let index = scan(&bytes).unwrap();
     assert_eq!(
         index.record(RecordKey(6)).unwrap().offset.0,
-        (START + 312) as u32
+        (START + 312) as u64
     );
     assert_eq!(
         index
@@ -393,7 +393,7 @@ fn legacy_padstack_omits_final_z2_and_v251_font_table_uses_64_byte_entries() {
     let index = scan(&bytes).unwrap();
     assert_eq!(
         index.record(RecordKey(8)).unwrap().offset.0,
-        (START + 392) as u32
+        (START + 392) as u64
     );
     let mut bytes = board(251, 0);
     let mut fonts = record(0x36, 251, 7, 36 + 2 * 64);
@@ -404,7 +404,28 @@ fn legacy_padstack_omits_final_z2_and_v251_font_table_uses_64_byte_entries() {
     bytes.extend(record(4, 251, 8, 24));
     assert_eq!(
         scan(&bytes).unwrap().record(RecordKey(8)).unwrap().offset.0,
-        (START + 164) as u32
+        (START + 164) as u64
+    );
+}
+
+#[test]
+fn definition_code_17_uses_1600_byte_entries_and_preserves_next_record_boundary() {
+    let mut bytes = board(181, 0);
+    let mut definitions = record(0x36, 181, 7, 36 + 2 * 1600);
+    put16(&mut definitions, 2, 17);
+    put32(&mut definitions, 16, 2);
+    put32(&mut definitions, 20, 2);
+    put32(&mut definitions, 24, 1);
+    bytes.extend(definitions);
+    bytes.extend(record(4, 181, 8, 24));
+    let index = scan(&bytes).unwrap();
+    assert_eq!(
+        index.record(RecordKey(7)).unwrap().byte_length,
+        36 + 2 * 1600
+    );
+    assert_eq!(
+        index.record(RecordKey(8)).unwrap().offset.0,
+        (START + 36 + 2 * 1600) as u64
     );
 }
 
@@ -513,7 +534,7 @@ fn v165_and_v166_paired_nets_preserve_following_record_boundaries_and_reject_tru
         assert_eq!(index.record(RecordKey(7)).unwrap().byte_length, 88);
         assert_eq!(
             index.record(RecordKey(8)).unwrap().offset.0,
-            (START + 88) as u32
+            (START + 88) as u64
         );
         for prefix in 1..88 {
             assert!(

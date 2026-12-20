@@ -39,9 +39,14 @@ fn vertex_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u3
     let hi = clamp(high.xy + high.zw + vec2f(2.0 * u.viewport.z / u.view.x), - limit, limit);
     o.position = screen_position(u.canvas.xy + u.canvas.zw * 0.5 + mix(lo, hi, quad_corner(vid)) * vec2f(u.view.y, - 1.0) * u.view.x);
     o.center = relative(p.center);
-    o.shape = p.shape;
+    let sub_pixel = u.viewport.w >= 0.5
+        && u.view.w < 0.5
+        && (p.source.w & 2u) == 0u
+        && p.ids.w != 25u
+        && max(p.shape.x, p.shape.y) * u.view.x / u.viewport.z < 1.0;
+    o.shape = select(p.shape, vec4f((p.shape.x + p.shape.y) * 0.5, p.shape.y, p.shape.z, p.shape.w), sub_pixel);
     o.rotation = p.rotation.xy;
-    o.kind = p.ids.w;
+    o.kind = select(p.ids.w, 2u, sub_pixel);
     o.source_flags = p.source.w;
     var material = u.color;
     if u.view.z != 0.0 && p.ids.z != 0u {
@@ -59,16 +64,17 @@ fn fragment_color(i: Out) -> vec4f {
     let x = ds_add(vec2f(board.x, 0.0), - i.center.xz);
     let y = ds_add(vec2f(board.y, 0.0), - i.center.yw);
     let d = vec2f(x.x + x.y, y.x + y.y);
-    let p = vec2f(dot(d, i.rotation), dot(d, vec2f(- i.rotation.y, i.rotation.x)));
     var distance: f32;
-    if i.kind == 2u || i.kind == 25u {
-        let radius = length(p);
+    let is_circle = i.kind == 2u || i.kind == 25u;
+    let radius = select(0.0, length(d), is_circle || (i.source_flags & 2u) != 0u);
+    if is_circle {
         distance = radius - i.shape.x * 0.5;
         if i.kind == 25u {
             distance = max(distance, i.shape.w * 0.5 - radius);
         }
     }
     else {
+        let p = vec2f(dot(d, i.rotation), dot(d, vec2f(- i.rotation.y, i.rotation.x)));
         let q = abs(p) - i.shape.xy * 0.5;
         let corner = i.shape.z;
         if i.kind == 3u || i.kind == 28u {
@@ -92,7 +98,7 @@ fn fragment_color(i: Out) -> vec4f {
         let diagonal = vec2f(logical.x + logical.y, logical.x - logical.y);
         let cell = abs(fract(diagonal / 8.0) - vec2f(0.5)) * 8.0;
         let hatch = 1.0 - smoothstep(0.35, 1.05, min(cell.x, cell.y));
-        let annulus = smoothstep(- px * 0.65, px * 0.65, length(p) - i.shape.w * 0.5);
+        let annulus = smoothstep(- px * 0.65, px * 0.65, radius - i.shape.w * 0.5);
         let pattern_coverage = max(hatch, annulus);
         let pattern_color = mix(vec3f(0.0, 1.0, 0.0), vec3f(1.0), hatch / max(pattern_coverage, 0.0001));
         return vec4f(pattern_color, i.tint.a * coverage * pattern_coverage);

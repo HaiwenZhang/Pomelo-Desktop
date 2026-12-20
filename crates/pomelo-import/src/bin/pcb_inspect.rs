@@ -327,7 +327,7 @@ struct DecodeRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProbeSpan {
-    offset: u32,
+    offset: u64,
     byte_length: u32,
     key: u32,
     record_type: u8,
@@ -503,7 +503,7 @@ fn scene_probe(
         stage: &'static str,
         path: &'a Path,
         sha256: String,
-        bytes: usize,
+        bytes: u64,
         version: u16,
         encoding: &'static str,
         source_records: usize,
@@ -514,14 +514,17 @@ fn scene_probe(
         locale: &'static str,
         localized_message: Option<String>,
     }
+    let sha256 = database
+        .content_sha256(&context)
+        .map_err(|e| e.diagnostic().with_path(source))?;
     // Serialize directly from the scene; a serde_json::Value would duplicate the entire board.
     let data = Report {
         schema_version: 1,
         kind: "metadata",
         stage: "scene",
         path: source,
-        sha256: hex::encode(Sha256::digest(database.source_bytes())),
-        bytes: database.source_bytes().len(),
+        sha256: hex::encode(sha256),
+        bytes: database.source_len(),
         version: database.header().version,
         encoding: database.encoding().tag(),
         source_records: database.index().records().len(),
@@ -670,7 +673,7 @@ fn annotation_probe(
         stage: &'static str,
         path: &'a Path,
         sha256: String,
-        bytes: usize,
+        bytes: u64,
         version: u16,
         encoding: &'static str,
         source_records: usize,
@@ -683,13 +686,16 @@ fn annotation_probe(
         localized_layers: Vec<String>,
         localized_diagnostics: Vec<String>,
     }
+    let sha256 = database
+        .content_sha256(&context)
+        .map_err(|e| e.diagnostic().with_path(source))?;
     let result_ref = result.as_ref().ok();
     let data = Report {
         schema_version: 1,
         stage: "annotations",
         path: source,
-        sha256: hex::encode(Sha256::digest(database.source_bytes())),
-        bytes: database.source_bytes().len(),
+        sha256: hex::encode(sha256),
+        bytes: database.source_len(),
         version: database.header().version,
         encoding: database.encoding().tag(),
         source_records: database.index().records().len(),
@@ -765,7 +771,7 @@ fn connectivity_probe(
         stage: &'static str,
         path: &'a Path,
         sha256: String,
-        bytes: usize,
+        bytes: u64,
         version: u16,
         encoding: &'static str,
         source_records: usize,
@@ -775,12 +781,15 @@ fn connectivity_probe(
         error: Option<&'a Diagnostic>,
         localized_message: Option<String>,
     }
+    let sha256 = database
+        .content_sha256(&context)
+        .map_err(|e| e.diagnostic().with_path(source))?;
     let data = Report {
         schema_version: 1,
         stage: "connectivity",
         path: source,
-        sha256: hex::encode(Sha256::digest(database.source_bytes())),
-        bytes: database.source_bytes().len(),
+        sha256: hex::encode(sha256),
+        bytes: database.source_len(),
         version: database.header().version,
         encoding: database.encoding().tag(),
         source_records: database.index().records().len(),
@@ -1236,12 +1245,15 @@ fn inspect_file(
             cancellation: &cancellation,
             progress: &|_| {},
         };
-        let bytes = pomelo_import::source::read_path(path, options, &context)
+        let source = pomelo_import::source::BrdSource::open_path(path, options, &context)
             .map_err(|error| error.diagnostic())?;
-        result.bytes = bytes.len() as u64;
+        result.bytes = source.len();
         // Bind index evidence to the exact input, including the frozen case manifest.
-        result.sha256 = Some(hex::encode(Sha256::digest(&bytes)));
-        let index = BrdIndex::read(&bytes, options, &IndexLimits::default(), &context)
+        let sha256 = source
+            .content_sha256(&context)
+            .map_err(|error| error.diagnostic())?;
+        result.sha256 = Some(hex::encode(sha256));
+        let index = BrdIndex::read_source(&source, options, &IndexLimits::default(), &context)
             .map_err(|error| error.diagnostic())?;
         result.encoding = index.encoding.tag();
         result.index = Some(index.summary());
@@ -1296,7 +1308,7 @@ fn write_index_data(path: &Path, index: &BrdIndex) -> Result<(), Diagnostic> {
         writer.write_all(&(index.strings.len() as u32).to_le_bytes())?;
         for record in index.records() {
             for value in [
-                record.offset.0,
+                record.offset.0 as u32,
                 record.byte_length,
                 record.key.0,
                 u32::from(record.record_type),

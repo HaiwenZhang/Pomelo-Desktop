@@ -56,8 +56,29 @@ pub(super) fn feature_edges(
     triangles: &[u32],
     generators: bool,
 ) -> Vec<u32> {
-    // Each undirected edge with the normals of the faces sharing it.
-    let mut faces: HashMap<(u32, u32), Vec<[f32; 3]>> = HashMap::new();
+    feature_edges_impl(vertices, triangles, generators)
+}
+
+pub(super) fn feature_edges_u16(
+    vertices: &[Vertex3d],
+    triangles: &[u16],
+    generators: bool,
+) -> Vec<u16> {
+    let as_u32: Vec<u32> = triangles.iter().map(|&i| u32::from(i)).collect();
+    feature_edges_impl(vertices, &as_u32, generators)
+        .into_iter()
+        .map(|i| i as u16)
+        .collect()
+}
+
+fn feature_edges_impl(vertices: &[Vertex3d], triangles: &[u32], generators: bool) -> Vec<u32> {
+    enum EdgeFaces {
+        One([f32; 3]),
+        Two([f32; 3], [f32; 3]),
+        Many,
+    }
+    // Each undirected edge with up to two incident face normals (stack-inlined, zero heap allocs).
+    let mut faces: HashMap<(u32, u32), EdgeFaces> = HashMap::with_capacity(triangles.len() / 2);
     for triangle in triangles.as_chunks::<3>().0 {
         let Some(n) = normal(vertices, triangle) else {
             continue;
@@ -68,24 +89,40 @@ pub(super) fn feature_edges(
             (triangle[2], triangle[0]),
         ] {
             if a != b {
-                faces.entry((a.min(b), a.max(b))).or_default().push(n);
+                let key = (a.min(b), a.max(b));
+                faces
+                    .entry(key)
+                    .and_modify(|entry| {
+                        *entry = match *entry {
+                            EdgeFaces::One(first) => EdgeFaces::Two(first, n),
+                            EdgeFaces::Two(..) | EdgeFaces::Many => EdgeFaces::Many,
+                        };
+                    })
+                    .or_insert(EdgeFaces::One(n));
             }
         }
     }
-    let mut edges: Vec<_> = faces
-        .into_iter()
-        .filter(|(edge, normals)| match normals.as_slice() {
-            [a, b] => {
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    for (edge, entry) in faces {
+        let keep = match entry {
+            EdgeFaces::Two(a, b) => {
                 a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < FEATURE_COS
-                    || (generators && generator(vertices, *edge, normals))
+                    || (generators && generator(vertices, edge, &[a, b]))
             }
-            _ => true,
-        })
-        .map(|(edge, _)| edge)
-        .collect();
+            EdgeFaces::One(_) | EdgeFaces::Many => true,
+        };
+        if keep {
+            edges.push(edge);
+        }
+    }
     // Stable output keeps uploads and tests deterministic.
     edges.sort_unstable();
-    edges.into_iter().flat_map(|(a, b)| [a, b]).collect()
+    let mut out = Vec::with_capacity(edges.len() * 2);
+    for (a, b) in edges {
+        out.push(a);
+        out.push(b);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -94,9 +131,9 @@ mod tests {
 
     fn vertex(x: f32, y: f32, z: f32) -> Vertex3d {
         Vertex3d {
-            position: [x, y, z, 1.0],
-            normal: [0.0; 4],
-            owner: [1, 0, 0, 0],
+            position: [x, y, z],
+            owner: 1,
+            normal: [0; 4],
         }
     }
 

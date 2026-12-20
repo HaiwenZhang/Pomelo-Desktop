@@ -83,10 +83,9 @@ impl SolidPipeline {
             upload_plan: vec![],
             planned_meshes: vec![false; scene.meshes.len()],
             cache: GeometryCache::new(
-                scene
-                    .meshes
-                    .iter()
-                    .map(|m| m.vertices.len() * size_of::<Vertex3d>() + m.indices.len() * 4),
+                scene.meshes.iter().map(|m| {
+                    m.vertices.len() * size_of::<Vertex3d>() + m.indices.len() * size_of::<u16>()
+                }),
                 scene
                     .pages
                     .iter()
@@ -152,7 +151,7 @@ impl SolidPipeline {
             let mesh = &scene.meshes[page.mesh];
             let mesh_bytes = if self.meshes[page.mesh].is_none() && !self.planned_meshes[page.mesh]
             {
-                mesh.vertices.len() * size_of::<Vertex3d>() + mesh.indices.len() * 4
+                mesh.vertices.len() * size_of::<Vertex3d>() + mesh.indices.len() * size_of::<u16>()
             } else {
                 0
             };
@@ -299,6 +298,12 @@ impl SolidPipeline {
                     self.active_mask[i] = true;
                 }
             }
+            self.opaque_batches
+                .sort_unstable_by_key(|&i| frame.scene.pages[i].mesh);
+            self.transparent_batches
+                .sort_unstable_by_key(|&i| frame.scene.pages[i].mesh);
+            self.edge_batches
+                .sort_unstable_by_key(|&i| frame.scene.pages[i].mesh);
             self.material_source = Some(Arc::clone(&frame.materials));
         }
         frame.scene.visible_pages(

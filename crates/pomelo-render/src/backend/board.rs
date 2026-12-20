@@ -420,6 +420,12 @@ impl<S: InstanceSource> TraceRenderer<S> {
             .as_ref()
             .is_some_and(|cache| Arc::ptr_eq(&cache.source, source) && cache.ready())
     }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn has_union_scratch(&self) -> bool {
+        self.pipeline
+            .as_ref()
+            .is_some_and(super::trace_pipeline::Pipeline::has_scratch)
+    }
     pub fn new(telemetry: Arc<TraceTelemetry>) -> Self {
         Self {
             residency_bytes: None,

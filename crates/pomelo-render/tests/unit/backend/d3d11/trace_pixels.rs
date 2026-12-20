@@ -286,6 +286,7 @@ fn hardware_custom_pad_outlines_preserve_holes_owner_kind_and_cache() {
         ),
         copper_opacity: 0.25,
         layer_order: Arc::new(vec![LayerId(0), LayerId(1)]),
+        navigating: false,
         glyphs: None,
         labels: None,
         zone_outlines: None,
@@ -1001,6 +1002,7 @@ fn hardware_copper_overlapping_holes_preserve_underlying_trace() {
         copper: layered,
         copper_opacity: 0.5,
         layer_order: Arc::new(vec![LayerId(2), LayerId(3), LayerId(1)]),
+        navigating: false,
     };
     target.bind(&context);
     board.draw(&gpu, &board_frame).unwrap();

@@ -113,7 +113,7 @@ impl PlacementDecoder<'_> {
             key,
             &[0x33],
             ReferenceLocation {
-                offset: FileOffset(offset as u32),
+                offset: FileOffset(offset as u64),
                 field: "Via",
             },
             context,

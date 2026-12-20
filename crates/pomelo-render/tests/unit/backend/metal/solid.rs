@@ -377,6 +377,141 @@ fn solid_depth_holes_and_order_independent_transparency_pixels() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+#[ignore = "requires a Metal adapter; verifies back-face culling winding across top/bottom/iso views"]
+fn solid_opaque_backface_culling_renders_top_bottom_and_isometric() {
+    use pomelo_core::interaction::camera3d::CameraView3d;
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let cancel = CancellationToken::default();
+    let square = |size: f64| {
+        vec![
+            Point::new(-size, -size),
+            Point::new(size, -size),
+            Point::new(size, size),
+            Point::new(-size, size),
+        ]
+    };
+    let board = BoardScene {
+        layers: vec![Layer {
+            id: LayerId(0),
+            name: "Top".into(),
+            function: LayerFunction::Conductor,
+            color: "#ffffff".into(),
+            source_flags: None,
+        }],
+        special_layers: vec![],
+        nets: Default::default(),
+        segments: vec![],
+        pins: vec![],
+        components: vec![],
+        vias: vec![],
+        zones: vec![Zone {
+            id: ObjectId(10),
+            layer: LayerId(0),
+            net: NetId(1),
+            kind: ZoneKind::Static,
+            paths: vec![],
+            mesh: CopperMesh::build(&[square(4.0)], &[], &MeshLimits::default(), &cancel).unwrap(),
+        }],
+        outline: vec![],
+        texts: vec![],
+        drawing_layers: vec![],
+        drawings: vec![],
+        bounds: BoardBounds {
+            min: Point::new(-4.0, -4.0),
+            max: Point::new(4.0, 4.0),
+        },
+        diagnostics: vec![],
+    };
+    let scene = Arc::new(
+        PreparedBoard3d::preview(
+            &board,
+            PreviewStackup {
+                board_mm: 1.6,
+                copper_mm: 0.4,
+                ..PreviewStackup::default()
+            },
+            SolidLimits::default(),
+            &cancel,
+        )
+        .unwrap(),
+    );
+    let texture = TextureDescriptor::new();
+    texture.set_width(64);
+    texture.set_height(64);
+    texture.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
+    texture.set_storage_mode(MTLStorageMode::Shared);
+    texture.set_usage(MTLTextureUsage::RenderTarget);
+    let target = raw.new_texture(&texture);
+    let bounds = gpui::Bounds::new(
+        gpui::point(gpui::ScaledPixels(0.0), gpui::ScaledPixels(0.0)),
+        gpui::size(gpui::ScaledPixels(64.0), gpui::ScaledPixels(64.0)),
+    );
+    let materials = Arc::new(vec![[0.0; 4], [1.0, 0.0, 0.0, 1.0]]);
+    for view in [
+        CameraView3d::Top,
+        CameraView3d::Bottom,
+        CameraView3d::Isometric,
+    ] {
+        let mut camera = Camera3d::default();
+        camera.set_view(view);
+        assert!(camera.fit(scene.bounds, [64.0; 2], 8.0));
+        let command = queue.new_command_buffer();
+        let clear = RenderPassDescriptor::new();
+        let c = clear.color_attachments().object_at(0).unwrap();
+        c.set_texture(Some(&target));
+        c.set_load_action(MTLLoadAction::Clear);
+        c.set_store_action(MTLStoreAction::Store);
+        c.set_clear_color(MTLClearColor::new(0.0, 1.0, 0.0, 1.0));
+        command.new_render_command_encoder(clear).end_encoding();
+        let paint = gpui::MetalPaintContext {
+            device: &raw,
+            command_buffer: command,
+            color_target: &target,
+            color_format: MTLPixelFormat::RGBA8Unorm,
+            target: gpui::GpuPaintTarget {
+                size: [64; 2],
+                bounds,
+                clip: bounds,
+                scale_factor: 1.0,
+                sample_count: 1,
+                opacity: 1.0,
+            },
+        };
+        let device = Device::new(&paint);
+        let mut pipeline = SolidPipeline::new(&device, &scene).unwrap();
+        let context = NativeGpuContext {
+            device,
+            bounds,
+            content_mask: gpui::ContentMask { bounds },
+            viewport: [64.0; 2],
+        };
+        let frame = SolidFrame {
+            scene: Arc::clone(&scene),
+            camera,
+            materials: Arc::clone(&materials),
+            z_scale: 1.0,
+            dielectric_only: false,
+        };
+        pipeline.draw(&context, &frame).unwrap();
+        command.commit();
+        command.wait_until_completed();
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        target.get_bytes(
+            pixels.as_mut_ptr().cast(),
+            64 * 4,
+            MTLRegion::new_2d(0, 0, 64, 64),
+            0,
+        );
+        let center = &pixels[(32 * 64 + 32) * 4..][..4];
+        assert!(
+            center[0] > 120 && center[1] < 20,
+            "view {view:?} must render opaque red copper at center (not back-face culled), got {center:?}"
+        );
+    }
+}
+
 fn load_archive(raw: &DeviceRef) -> Option<BinaryArchive> {
     std::env::var_os("POMELO_METAL_ARCHIVE").map(|path| {
         let desc = BinaryArchiveDescriptor::new();

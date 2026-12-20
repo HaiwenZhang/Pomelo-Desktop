@@ -80,7 +80,7 @@ fn database_owns_one_source_and_keeps_zero_string_keys_separate_from_record_iden
         .unwrap();
     assert_eq!(
         (record.span.key, record.span.offset),
-        (RecordKey(u32::MAX), FileOffset(START as u32))
+        (RecordKey(u32::MAX), FileOffset(START as u64))
     );
 }
 

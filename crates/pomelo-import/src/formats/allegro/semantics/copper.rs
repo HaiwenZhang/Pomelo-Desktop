@@ -31,12 +31,18 @@ pub struct CopperLimits {
 }
 impl Default for CopperLimits {
     fn default() -> Self {
+        let max_bytes = usize::try_from(crate::scaled_memory_budget(
+            2,
+            2 * 1024 * 1024 * 1024,
+            12 * 1024 * 1024 * 1024,
+        ))
+        .unwrap_or(usize::MAX);
         Self {
             geometry: GeometryLimits::default(),
             mesh: MeshLimits::default(),
             objects: CacheLimits {
-                max_bytes: 2 * 1024 * 1024 * 1024,
-                max_entries: 8_000_000,
+                max_bytes,
+                max_entries: 32_000_000,
             },
             chain: ChainLimits::default(),
         }
@@ -114,6 +120,7 @@ impl<'a> CopperDecoder<'a> {
         workers: usize,
         context: &ImportContext<'_>,
         force: bool,
+        cache: Option<&crate::cache::TriangulationCache>,
     ) -> Result<(), ImportError> {
         let available = self.budget.available().min(scene_available);
         let Some(jobs) = &mut self.pending else {
@@ -122,7 +129,7 @@ impl<'a> CopperDecoder<'a> {
         if !force && jobs.len() < 512 && self.pending_points < 4_000_000 {
             return Ok(());
         }
-        zone_mesh::complete(jobs, zones, available, workers, context.cancellation)?;
+        zone_mesh::complete_cached(jobs, zones, available, workers, context.cancellation, cache)?;
         jobs.clear();
         self.pending_points = 0;
         Ok(())

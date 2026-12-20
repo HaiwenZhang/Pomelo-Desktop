@@ -7,6 +7,10 @@ fn all_metal_shader_sources_compile() {
     options.set_fast_math_enabled(false);
     for shader in [
         Shader::Trace,
+        Shader::TraceCoverage,
+        Shader::TracePaint,
+        Shader::TraceComposite,
+        Shader::BoardBlit,
         Shader::Pad,
         Shader::Text,
         Shader::Label,

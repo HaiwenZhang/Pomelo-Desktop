@@ -30,13 +30,14 @@ impl Device<'_> {
             BufferKind::Material => self.buffer_limit(false),
             _ => self.buffer_limit(true),
         };
+        let aligned = data.len().next_multiple_of(4);
         ensure!(
-            !data.is_empty() && data.len() <= limit,
+            !data.is_empty() && aligned <= limit,
             "SOLID_GPU_BUFFER_LIMIT"
         );
         let raw = self.raw.create_buffer(&BufferDescriptor {
             label: Some("Solid geometry"),
-            size: data.len() as u64,
+            size: aligned as u64,
             usage: match kind {
                 BufferKind::Vertex => BufferUsages::VERTEX,
                 BufferKind::Index => BufferUsages::INDEX,
@@ -44,7 +45,13 @@ impl Device<'_> {
             },
             mapped_at_creation: true,
         });
-        raw.slice(..).get_mapped_range_mut()?.copy_from_slice(data);
+        {
+            let mut mapped = raw.slice(..).get_mapped_range_mut()?;
+            mapped.slice(..data.len()).copy_from_slice(data);
+            if data.len() < aligned {
+                mapped.slice(data.len()..).fill(0);
+            }
+        }
         raw.unmap();
         Ok(Buffer {
             raw,
@@ -111,18 +118,18 @@ impl SolidDriver {
         });
         let vertices = [
             VertexAttribute {
-                format: VertexFormat::Float32x4,
+                format: VertexFormat::Float32x3,
                 offset: 0,
                 shader_location: 0,
             },
             VertexAttribute {
-                format: VertexFormat::Float32x4,
+                format: VertexFormat::Snorm16x4,
                 offset: 16,
                 shader_location: 1,
             },
             VertexAttribute {
-                format: VertexFormat::Uint32x4,
-                offset: 32,
+                format: VertexFormat::Uint32,
+                offset: 12,
                 shader_location: 2,
             },
         ];
@@ -140,7 +147,7 @@ impl SolidDriver {
         ];
         let buffers = [
             Some(VertexBufferLayout {
-                array_stride: 48,
+                array_stride: 24,
                 step_mode: VertexStepMode::Vertex,
                 attributes: &vertices,
             }),
@@ -206,7 +213,11 @@ impl SolidDriver {
                         &opaque_targets
                     },
                 }),
-                primitive: PrimitiveState::default(),
+                primitive: PrimitiveState {
+                    front_face: FrontFace::Ccw,
+                    cull_mode: if transparent { None } else { Some(Face::Back) },
+                    ..Default::default()
+                },
                 depth_stencil: Some(DepthStencilState {
                     format: TextureFormat::Depth32Float,
                     depth_write_enabled: Some(!transparent),
@@ -434,6 +445,7 @@ impl SolidDriver {
             });
             pass.set_bind_group(0, &geometry, &[]);
             let mut calls = 0;
+            let mut bound_mesh: Option<usize> = None;
             for &id in if transparent {
                 draw.transparent
             } else {
@@ -447,9 +459,12 @@ impl SolidDriver {
                 else {
                     continue;
                 };
-                pass.set_vertex_buffer(0, mesh.vertices.raw.slice(..));
+                if bound_mesh != Some(page.mesh) {
+                    pass.set_vertex_buffer(0, mesh.vertices.raw.slice(..));
+                    pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint16);
+                    bound_mesh = Some(page.mesh);
+                }
                 pass.set_vertex_buffer(1, instances.raw.slice(..));
-                pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint32);
                 pass.draw_indexed(
                     draw.scene.meshes[page.mesh].draw_indices(draw.uniforms.parameters[3]),
                     0,
@@ -460,6 +475,7 @@ impl SolidDriver {
             if !transparent && !draw.edges.is_empty() {
                 pass.set_pipeline(edge_pipeline);
                 pass.set_bind_group(0, &geometry, &[]);
+                let mut bound_mesh: Option<usize> = None;
                 for &id in draw.edges {
                     if !draw.visible[id] {
                         continue;
@@ -470,9 +486,12 @@ impl SolidDriver {
                     else {
                         continue;
                     };
-                    pass.set_vertex_buffer(0, mesh.vertices.raw.slice(..));
+                    if bound_mesh != Some(page.mesh) {
+                        pass.set_vertex_buffer(0, mesh.vertices.raw.slice(..));
+                        pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint16);
+                        bound_mesh = Some(page.mesh);
+                    }
                     pass.set_vertex_buffer(1, instances.raw.slice(..));
-                    pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint32);
                     pass.draw_indexed(
                         draw.scene.meshes[page.mesh].edges.clone(),
                         0,

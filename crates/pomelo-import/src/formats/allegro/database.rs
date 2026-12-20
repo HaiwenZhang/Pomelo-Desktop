@@ -5,12 +5,13 @@ use super::{
     header::BrdHeader,
     index::{BrdIndex, FileOffset, IndexLimits, RecordKey, RecordSpan},
 };
-use crate::{ImportContext, ImportError, ImportOptions, TextEncoding};
+use crate::{ImportContext, ImportError, ImportOptions, TextEncoding, source::BrdSource};
 use std::{collections::HashSet, path::Path};
 
-/// One source buffer and its validated index; queries never retain a complete record AST.
+/// One immutable source (in-memory or paged out-of-core) and its validated index;
+/// queries never retain a complete record AST.
 pub struct BrdDatabase {
-    bytes: Vec<u8>,
+    source: BrdSource,
     index: BrdIndex,
     encoding: TextEncoding,
     decode_limits: DecodeLimits,
@@ -64,10 +65,26 @@ impl BrdDatabase {
         decode_limits: DecodeLimits,
         context: &ImportContext<'_>,
     ) -> Result<Self, ImportError> {
-        let index = BrdIndex::read(&bytes, options, index_limits, context)?;
+        Self::read_source(
+            BrdSource::from_bytes(bytes),
+            options,
+            index_limits,
+            decode_limits,
+            context,
+        )
+    }
+
+    pub fn read_source(
+        source: BrdSource,
+        options: &ImportOptions,
+        index_limits: &IndexLimits,
+        decode_limits: DecodeLimits,
+        context: &ImportContext<'_>,
+    ) -> Result<Self, ImportError> {
+        let index = BrdIndex::read_source(&source, options, index_limits, context)?;
         let encoding = index.encoding;
         Ok(Self {
-            bytes,
+            source,
             index,
             encoding,
             decode_limits,
@@ -81,8 +98,8 @@ impl BrdDatabase {
         decode_limits: DecodeLimits,
         context: &ImportContext<'_>,
     ) -> Result<Self, ImportError> {
-        let bytes = crate::source::read_path(path, options, context)?;
-        Self::read(bytes, options, index_limits, decode_limits, context)
+        let source = BrdSource::open_path(path, options, context)?;
+        Self::read_source(source, options, index_limits, decode_limits, context)
     }
 
     pub fn header(&self) -> &BrdHeader {
@@ -94,8 +111,19 @@ impl BrdDatabase {
     pub fn index(&self) -> &BrdIndex {
         &self.index
     }
+    pub fn source_len(&self) -> u64 {
+        self.source.len()
+    }
+    pub fn is_paged(&self) -> bool {
+        matches!(self.source, BrdSource::Paged(_))
+    }
+    pub fn content_sha256(&self, context: &ImportContext<'_>) -> Result<[u8; 32], ImportError> {
+        self.source.content_sha256(context)
+    }
     pub fn source_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.source
+            .as_slice()
+            .expect("source_bytes() is only available for in-memory BrdDatabase instances")
     }
     pub fn string(&self, key: u32) -> Option<&str> {
         self.index.strings.get(&key).map(String::as_str)
@@ -227,11 +255,39 @@ impl BrdDatabase {
         span: RecordSpan,
         context: &ImportContext<'_>,
     ) -> Result<LocatedRecord, ImportError> {
-        let fields = RecordDecoder::new(&self.bytes, self.header(), self.encoding).decode(
-            &span,
-            &self.decode_limits,
-            context,
-        )?;
+        let fields = match &self.source {
+            BrdSource::Memory(bytes) => RecordDecoder::new(bytes, self.header(), self.encoding)
+                .decode(&span, &self.decode_limits, context)?,
+            BrdSource::Paged(file) => {
+                let len = span.byte_length as usize;
+                let total_len = file.len() as usize;
+                if len <= 256 {
+                    let mut stack_buf = [0u8; 256];
+                    file.read_range(span.offset.0, &mut stack_buf[..len])?;
+                    RecordDecoder::decode_window(
+                        &stack_buf[..len],
+                        total_len,
+                        self.header(),
+                        self.encoding,
+                        &span,
+                        &self.decode_limits,
+                        context,
+                    )?
+                } else {
+                    let mut buf = vec![0u8; len];
+                    file.read_range(span.offset.0, &mut buf)?;
+                    RecordDecoder::decode_window(
+                        &buf,
+                        total_len,
+                        self.header(),
+                        self.encoding,
+                        &span,
+                        &self.decode_limits,
+                        context,
+                    )?
+                }
+            }
+        };
         Ok(LocatedRecord { span, fields })
     }
 }

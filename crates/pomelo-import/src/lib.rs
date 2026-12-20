@@ -1,9 +1,13 @@
 //! Local PCB import contracts and native board-format readers.
 
+pub mod cache;
 pub mod formats;
 pub mod source;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use pomelo_core::{
     i18n::MessageKey,
@@ -433,17 +437,42 @@ impl TextEncoding {
     }
 }
 
+use std::sync::OnceLock;
+
+/// Cached total physical RAM reported by the OS (0 if unavailable).
+pub(crate) fn system_memory_bytes() -> u64 {
+    static TOTAL_RAM: OnceLock<u64> = OnceLock::new();
+    *TOTAL_RAM.get_or_init(|| {
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
+        system.total_memory()
+    })
+}
+
+/// Scale a conservative byte budget with physical RAM, clamped between `[min_bytes, max_bytes]`.
+pub(crate) fn scaled_memory_budget(divisor: u64, min_bytes: u64, max_bytes: u64) -> u64 {
+    let total = system_memory_bytes();
+    if total == 0 {
+        return min_bytes;
+    }
+    (total / divisor.max(1)).clamp(min_bytes, max_bytes)
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
     pub text_encoding: TextEncoding,
     pub max_file_bytes: u64,
+    /// Optional content-hashed binary cache directory for copper polygon triangulations.
+    pub triangulation_cache_dir: Option<PathBuf>,
 }
 
 impl Default for ImportOptions {
     fn default() -> Self {
         Self {
             text_encoding: TextEncoding::Auto,
-            max_file_bytes: 1024 * 1024 * 1024,
+            // Allow 5 GiB+ boards out of the box (paged I/O avoids loading the whole file into RAM).
+            max_file_bytes: 8 * 1024 * 1024 * 1024,
+            triangulation_cache_dir: None,
         }
     }
 }

@@ -189,8 +189,10 @@ impl BoardViewport {
             .collect()
     }
 
-    /// Prepare the visible conductor layers in the background. When memory runs
-    /// short the preparation steps down in detail instead of failing.
+    /// Prepare the visible conductor layers in the background. On large multi-layer
+    /// boards, an outer-layer first-frame preview is published immediately while the
+    /// full requested layer set prepares in the background. When memory runs short
+    /// the preparation steps down in detail instead of failing.
     pub(super) fn start_3d_preparation(&mut self, cx: &mut Context<Self>) {
         let settings = self.view3d.settings;
         let stackup = PreviewStackup {
@@ -224,39 +226,103 @@ impl BoardViewport {
         let cancel = self.view3d.cancel.clone();
         let source = self.scene.clone();
         let budget = self.preparation_budget.clone();
-        let worker = cx.background_spawn(async move {
-            use pomelo_render::scene::board3d::{DETAIL_LADDER, layer_subset, out_of_memory};
-            let mut last = None;
-            for detail in DETAIL_LADDER {
-                let layers = detail.layers(&source, &requested);
-                let subset;
-                let board = if layers == all {
-                    source.as_ref()
-                } else {
-                    subset = layer_subset(&source, &layers);
-                    &subset
-                };
-                match pomelo_render::preparation_memory::PreparationMemory::new(budget.clone())
-                    .prepare_board3d(board, detail.stackup(stackup), &cancel)
-                {
-                    Ok(scene) => return Ok((scene, detail, layers)),
-                    Err(error) if out_of_memory(&error) => last = Some(error),
-                    Err(error) => return Err(error),
+        let heavy_multilayer = requested.len() > 2
+            && source
+                .segments
+                .len()
+                .saturating_add(source.zones.len().saturating_mul(64))
+                .saturating_add(source.vias.len())
+                >= 20_000;
+        self.view3d.task = Some(cx.spawn(async move |this, cx| {
+            use pomelo_render::scene::board3d::{DETAIL_LADDER, Detail3d, out_of_memory};
+            let mut has_preview = false;
+            // Stage 1: publish outer layers (top + bottom + connecting vias) quickly
+            // so the user can orbit large multi-layer boards within ~1 second.
+            if heavy_multilayer {
+                let outer_layers = Detail3d::OuterOnly.layers(&source, &requested);
+                if outer_layers.len() < requested.len() && !outer_layers.is_empty() {
+                    let s1_source = source.clone();
+                    let s1_budget = budget.clone();
+                    let s1_cancel = cancel.clone();
+                    let s1_layers = outer_layers.clone();
+                    let preview_result = cx
+                        .background_spawn(async move {
+                            pomelo_render::preparation_memory::PreparationMemory::new(s1_budget)
+                                .prepare_board3d_layers(
+                                    &s1_source,
+                                    Detail3d::OuterOnly.stackup(stackup),
+                                    Some(&s1_layers),
+                                    &s1_cancel,
+                                )
+                        })
+                        .await;
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    if let Ok(scene) = preview_result {
+                        has_preview = true;
+                        let _ = this.update(cx, |this, cx| {
+                            this.view3d.scene = Some(Arc::new(scene));
+                            this.view3d.detail = Detail3d::OuterOnly;
+                            this.view3d.prepared_layers = outer_layers;
+                            this.view3d.initialized =
+                                std::mem::take(&mut this.view3d.camera_restored);
+                            this.view3d.materials = None;
+                            cx.notify();
+                        });
+                    }
                 }
             }
-            Err(last.expect("the detail ladder is not empty"))
-        });
-        self.view3d.task = Some(cx.spawn(async move |this, cx| {
-            let result = worker.await;
+            // Stage 2: prepare full requested layers (falling back along DETAIL_LADDER).
+            let s2_cancel = cancel.clone();
+            let result = cx
+                .background_spawn(async move {
+                    let mut last = None;
+                    for detail in DETAIL_LADDER {
+                        if has_preview && detail == Detail3d::OuterOnly {
+                            break;
+                        }
+                        let layers = detail.layers(&source, &requested);
+                        let subset = (layers != all).then_some(&layers);
+                        match pomelo_render::preparation_memory::PreparationMemory::new(
+                            budget.clone(),
+                        )
+                        .prepare_board3d_layers(
+                            &source,
+                            detail.stackup(stackup),
+                            subset,
+                            &s2_cancel,
+                        ) {
+                            Ok(scene) => return Ok(Some((scene, detail, layers))),
+                            Err(error) if out_of_memory(&error) => last = Some(error),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if has_preview {
+                        Ok(None)
+                    } else {
+                        Err(last.expect("the detail ladder is not empty"))
+                    }
+                })
+                .await;
+            if cancel.is_cancelled() {
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
                 this.view3d.pending = false;
                 match result {
-                    Ok((scene, detail, layers)) => {
+                    Ok(Some((scene, detail, layers))) => {
+                        let preserve_camera =
+                            this.view3d.initialized || this.view3d.camera_restored;
                         this.view3d.scene = Some(Arc::new(scene));
                         this.view3d.detail = detail;
                         this.view3d.prepared_layers = layers;
-                        this.view3d.initialized = std::mem::take(&mut this.view3d.camera_restored);
+                        this.view3d.initialized = preserve_camera;
+                        this.view3d.camera_restored = false;
                         this.view3d.materials = None;
+                    }
+                    Ok(None) => {
+                        // Stage 1 outer-only preview remains active because full/coarse exceeded budget.
                     }
                     Err(e) => this.view3d.error = Some(e.to_string()),
                 }
@@ -431,14 +497,17 @@ impl BoardViewport {
         let set = Arc::clone(self.review.set.objects());
         let groups = self.review.object_colors.clone();
         let v = &mut self.view3d;
-        if let Some(cache) = &v.materials
-            && Arc::ptr_eq(&cache.display, &self.display)
-            && cache.selected == self.selected_target
-            && Arc::ptr_eq(&cache.related, &self.selected_related_objects)
-            && Arc::ptr_eq(&cache.set, &set)
+        let same_non_hover = v.materials.as_ref().is_some_and(|cache| {
+            Arc::ptr_eq(&cache.display, &self.display)
+                && cache.selected == self.selected_target
+                && Arc::ptr_eq(&cache.related, &self.selected_related_objects)
+                && Arc::ptr_eq(&cache.set, &set)
+                && cache.groups.as_ref().map(Arc::as_ptr) == groups.as_ref().map(Arc::as_ptr)
+                && cache.settings == v.settings
+        });
+        if same_non_hover
+            && let Some(cache) = &v.materials
             && cache.hovered == v.hovered
-            && cache.groups.as_ref().map(Arc::as_ptr) == groups.as_ref().map(Arc::as_ptr)
-            && cache.settings == v.settings
         {
             return cache.colors.clone();
         }
@@ -455,22 +524,35 @@ impl BoardViewport {
         } else {
             None
         };
-        let colors = Arc::new(scene.materials(
-            &self.scene,
-            &self.display,
-            &pomelo_render::scene::board3d::MaterialOptions {
-                mode: v.settings.mode,
-                selected,
-                selected_net: net,
-                related: &self.selected_related_objects,
-                secondary: &set,
-                hovered: v.hovered.filter(|_| v.settings.hover_preview),
-                unselected_opacity: v.settings.unselected_opacity,
-                selected_solid: v.settings.selected_solid,
-                show_dielectric: v.settings.show_dielectric,
-                group_colors: groups.as_deref(),
-            },
-        ));
+        let options = pomelo_render::scene::board3d::MaterialOptions {
+            mode: v.settings.mode,
+            selected,
+            selected_net: net,
+            related: &self.selected_related_objects,
+            secondary: &set,
+            hovered: v.hovered.filter(|_| v.settings.hover_preview),
+            unselected_opacity: v.settings.unselected_opacity,
+            selected_solid: v.settings.selected_solid,
+            show_dielectric: v.settings.show_dielectric,
+            group_colors: groups.as_deref(),
+        };
+        let colors = if same_non_hover
+            && let Some(cache) = &v.materials
+            && v.settings.hover_preview
+        {
+            Arc::new(scene.patch_hover_materials(
+                &self.scene,
+                &self.display,
+                &options,
+                cache.hovered,
+                &cache.colors,
+            ))
+        } else if same_non_hover && let Some(cache) = &v.materials {
+            // hover_preview is disabled, so changing hovered leaves materials identical.
+            cache.colors.clone()
+        } else {
+            Arc::new(scene.materials(&self.scene, &self.display, &options))
+        };
         v.materials = Some(MaterialCache {
             display: self.display.clone(),
             selected: self.selected_target,

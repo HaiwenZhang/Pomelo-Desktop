@@ -286,3 +286,66 @@ fn v181_unknown_chain_links_are_not_treated_as_header_sentinels() {
         Err(ImportError::MissingReference { key, .. }) if key == SENTINEL + 1
     ));
 }
+
+#[test]
+fn v181_paged_out_of_core_source_matches_in_memory_database_and_scene() {
+    use pomelo_import::{
+        formats::allegro::semantics::scene::{SceneBuilder, SceneLimits},
+        source::BrdSource,
+    };
+
+    let bytes = source();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paged-18.1.brd");
+    std::fs::write(&path, &bytes).unwrap();
+    let token = CancellationToken::default();
+    let ctx = context(&token);
+    let options = ImportOptions::default();
+
+    let mem_db = BrdDatabase::read(
+        bytes,
+        &options,
+        &IndexLimits::default(),
+        DecodeLimits::default(),
+        &ctx,
+    )
+    .unwrap();
+    assert!(!mem_db.is_paged());
+
+    // Force paged out-of-core mode using a tiny threshold (128 bytes).
+    let paged_source = BrdSource::open_path_with_threshold(&path, &options, 128, &ctx).unwrap();
+    let paged_db = BrdDatabase::read_source(
+        paged_source,
+        &options,
+        &IndexLimits::default(),
+        DecodeLimits::default(),
+        &ctx,
+    )
+    .unwrap();
+    assert!(paged_db.is_paged());
+    assert_eq!(paged_db.source_len(), mem_db.source_len());
+    assert_eq!(
+        paged_db.content_sha256(&ctx).unwrap(),
+        mem_db.content_sha256(&ctx).unwrap()
+    );
+    assert_eq!(
+        paged_db.index().records().len(),
+        mem_db.index().records().len()
+    );
+    assert_eq!(
+        paged_db.index().summary().keyed_records,
+        mem_db.index().summary().keyed_records
+    );
+
+    let mem_scene = SceneBuilder::new(&mem_db, SceneLimits::default())
+        .build(&ctx)
+        .unwrap();
+    let paged_scene = SceneBuilder::new(&paged_db, SceneLimits::default())
+        .build(&ctx)
+        .unwrap();
+    assert_eq!(paged_scene.layers.len(), mem_scene.layers.len());
+    assert_eq!(paged_scene.segments.len(), mem_scene.segments.len());
+    assert_eq!(paged_scene.texts.len(), mem_scene.texts.len());
+    assert_eq!(paged_scene.bounds, mem_scene.bounds);
+    assert_eq!(paged_scene.texts[0].text, mem_scene.texts[0].text);
+}

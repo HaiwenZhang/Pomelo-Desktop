@@ -6,6 +6,7 @@ mod parallel;
 pub mod raster;
 mod round;
 mod spatial;
+mod trace_chain;
 use super::solid::{PadSolidSource, PreparedSolid, SolidPrepareError, ViaWallSpan};
 use pomelo_core::{
     display::{BoardDisplay, DisplayCategory},
@@ -51,27 +52,69 @@ impl Default for PreviewStackup {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex3d {
-    pub position: [f32; 4],
-    pub normal: [f32; 4],
-    pub owner: [u32; 4],
+    pub position: [f32; 3],
+    pub owner: u32,
+    /// Normalized signed 16-bit normal (`snorm16x4`); `w == i16::MAX` marks smooth curved walls.
+    pub normal: [i16; 4],
+}
+impl Vertex3d {
+    #[inline]
+    pub fn pack_normal(normal: [f32; 4]) -> [i16; 4] {
+        normal.map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+    }
+
+    #[inline]
+    pub fn unpack_normal(self) -> [f32; 4] {
+        self.normal
+            .map(|v| (f32::from(v) / 32767.0).clamp(-1.0, 1.0))
+    }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Instance3d {
     /// Translation relative to board origin, then cosine/sine of the placement angle.
     pub transform: [f32; 4],
-    /// [source ID, capsule flag, f32 end-extension bits, circular-side shading flag]. Zero ID uses vertex ownership.
+    /// `[source ID, flags (bit 0 = capsule, bit 1 = smooth_round), f32 end-extension bits, f32 z_offset bits]`.
+    /// Zero source ID uses vertex ownership.
     pub owner: [u32; 4],
 }
-const _: () = assert!(size_of::<Vertex3d>() == 48 && size_of::<Instance3d>() == 32);
+impl Instance3d {
+    #[inline]
+    pub fn is_capsule(self) -> bool {
+        (self.owner[1] & 1) != 0
+    }
+    #[inline]
+    pub fn is_smooth_round(self) -> bool {
+        (self.owner[1] & 2) != 0
+    }
+    #[inline]
+    pub fn set_smooth_round(&mut self, smooth: bool) {
+        if smooth {
+            self.owner[1] |= 2;
+        } else {
+            self.owner[1] &= !2;
+        }
+    }
+    #[inline]
+    pub fn z_offset(self) -> f32 {
+        f32::from_bits(self.owner[3])
+    }
+}
+const _: () = assert!(size_of::<Vertex3d>() == 24 && size_of::<Instance3d>() == 32);
 
-pub const PAGE_VERTICES: usize = 65_536;
+/// Keep vertex indices strictly below `u16::MAX` (0xFFFF primitive restart sentinel).
+pub const PAGE_VERTICES: usize = 65_535;
 pub const PAGE_INDICES: usize = 393_216;
 pub const PAGE_INSTANCES: usize = 4_096;
 
+pub(super) struct UnpagedMesh {
+    pub(super) vertices: Vec<Vertex3d>,
+    pub(super) indices: Vec<u32>,
+}
+
 pub struct Mesh3d {
     pub vertices: Vec<Vertex3d>,
-    pub indices: Vec<u32>,
+    pub indices: Vec<u16>,
     /// Optional screen-error-bounded index ranges, sharing the full-resolution vertices.
     pub round_lods: Vec<RoundLod3d>,
     /// Line-list feature edges stored after every triangle range; empty when absent.
@@ -93,14 +136,14 @@ impl Mesh3d {
     }
     /// Append feature edges of the full-resolution triangles.
     /// Append edges already computed for this mesh's vertices.
-    pub(crate) fn append_edges(&mut self, lines: Vec<u32>) {
+    pub(crate) fn append_edges(&mut self, lines: Vec<u16>) {
         let start = self.indices.len() as u32;
         self.indices.extend(lines);
         self.edges = start..self.indices.len() as u32;
     }
     pub(crate) fn add_edges(&mut self, generators: bool) {
         let fine = self.fine_index_count();
-        let edges = edges::feature_edges(&self.vertices, &self.indices[..fine], generators);
+        let edges = edges::feature_edges_u16(&self.vertices, &self.indices[..fine], generators);
         let start = self.indices.len() as u32;
         self.indices.extend(edges);
         self.edges = start..self.indices.len() as u32;
@@ -172,6 +215,8 @@ pub struct Source3d {
     pub transform: [f32; 4],
     /// Capsule endpoints move by ±extension; rounded ends keep their radius.
     pub extension: f32,
+    /// Model-space Z translation applied to local shared-prototype vertices.
+    pub z_offset: f64,
     /// A display-only dielectric slab: never picked or selected.
     pub dielectric: bool,
 }
@@ -218,6 +263,8 @@ pub struct PreparedBoard3d {
     pub meshes: Vec<Mesh3d>,
     pub pages: Vec<Page3d>,
     pub parts: Vec<SourcePart3d>,
+    /// Transient prototype keys for cross-layer parallel mesh deduplication (empty after merge).
+    shared_keys: Vec<Option<[u64; 16]>>,
     source_index: spatial::SpatialIndex3d,
     page_index: spatial::SpatialIndex3d,
     /// Materials and vertex/instance ownership use one-based indices into this array.
@@ -230,6 +277,45 @@ pub struct PreparedBoard3d {
     pub preview: PreviewStackup,
 }
 
+struct SharedHoles {
+    holes: Vec<holes::Hole>,
+    index: spatial::SpatialIndex3d,
+}
+
+impl SharedHoles {
+    fn build(
+        board: &BoardScene,
+        limits: SolidLimits,
+        cancel: &CancellationToken,
+    ) -> Result<Self, SolidPrepareError> {
+        let fail = SolidPrepareError::Scene;
+        let count = holes::count(board);
+        let index_bytes = spatial::SpatialIndex3d::estimate_bytes(count);
+        let hole_limits = SolidLimits {
+            max_allocation_bytes: limits.max_allocation_bytes.saturating_sub(index_bytes),
+            ..limits
+        };
+        let holes = holes::build(board, hole_limits, cancel).map_err(fail)?;
+        let index =
+            spatial::SpatialIndex3d::build(holes.len(), |id| holes::bounds(&holes[id]), cancel)?;
+        Ok(Self { holes, index })
+    }
+
+    fn allocation_bytes(&self) -> usize {
+        self.holes.capacity() * size_of::<holes::Hole>() + self.index.allocation_bytes()
+    }
+}
+
+#[derive(Default)]
+struct LayerBucket {
+    segments: Vec<usize>,
+    zones: Vec<usize>,
+    pin_pads: Vec<(usize, usize)>,
+    via_pads: Vec<(usize, usize)>,
+    via_bodies: Vec<usize>,
+    weight: usize,
+}
+
 impl PreparedBoard3d {
     pub fn preview(
         board: &BoardScene,
@@ -237,15 +323,60 @@ impl PreparedBoard3d {
         limits: SolidLimits,
         cancel: &CancellationToken,
     ) -> Result<Self, SolidPrepareError> {
-        Self::preview_with_workers(board, preview, limits, cancel, parallel::worker_limit())
+        Self::preview_with_workers_and_layers(
+            board,
+            preview,
+            None,
+            limits,
+            cancel,
+            parallel::worker_limit(),
+        )
+    }
+
+    /// Zero-copy preparation of a subset of conductor layers while retaining the
+    /// full board stackup heights so layer Z positions remain identical when streaming
+    /// additional layers in later.
+    pub fn preview_layers(
+        board: &BoardScene,
+        preview: PreviewStackup,
+        included: &std::collections::BTreeSet<LayerId>,
+        limits: SolidLimits,
+        cancel: &CancellationToken,
+    ) -> Result<Self, SolidPrepareError> {
+        Self::preview_with_workers_and_layers(
+            board,
+            preview,
+            Some(included),
+            limits,
+            cancel,
+            parallel::worker_limit(),
+        )
     }
 
     fn preview_partition(
         board: &BoardScene,
         preview: PreviewStackup,
+        limits: SolidLimits,
+        cancel: &CancellationToken,
+        only: Option<LayerId>,
+        included: Option<&std::collections::BTreeSet<LayerId>>,
+    ) -> Result<Self, SolidPrepareError> {
+        Self::preview_partition_inner(
+            board, preview, limits, cancel, only, included, None, None, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn preview_partition_inner(
+        board: &BoardScene,
+        preview: PreviewStackup,
         mut limits: SolidLimits,
         cancel: &CancellationToken,
         only: Option<LayerId>,
+        included: Option<&std::collections::BTreeSet<LayerId>>,
+        shared_holes: Option<&SharedHoles>,
+        bucket: Option<&LayerBucket>,
+        build_spatial_index: bool,
     ) -> Result<Self, SolidPrepareError> {
         let fail = SolidPrepareError::Scene;
         if ![
@@ -282,18 +413,18 @@ impl PreparedBoard3d {
                 (id, [top - preview.copper_mm, top])
             })
             .collect();
-        let count = holes::count(board);
-        let index_bytes = spatial::SpatialIndex3d::estimate_bytes(count);
-        let hole_limits = SolidLimits {
-            max_allocation_bytes: limits.max_allocation_bytes.saturating_sub(index_bytes),
-            ..limits
+        let owned_holes;
+        let holes_ref = if let Some(shared) = shared_holes {
+            shared
+        } else {
+            owned_holes = SharedHoles::build(board, limits, cancel)?;
+            limits.max_allocation_bytes = limits
+                .max_allocation_bytes
+                .saturating_sub(owned_holes.allocation_bytes());
+            &owned_holes
         };
-        let holes = holes::build(board, hole_limits, cancel).map_err(fail)?;
-        let hole_index =
-            spatial::SpatialIndex3d::build(holes.len(), |id| holes::bounds(&holes[id]), cancel)?;
-        limits.max_allocation_bytes = limits.max_allocation_bytes.saturating_sub(
-            holes.capacity() * size_of::<holes::Hole>() + hole_index.allocation_bytes(),
-        );
+        let holes = &holes_ref.holes;
+        let hole_index = &holes_ref.index;
         let mut builder = Builder {
             origin: board.bounds.center(),
             groups: vec![],
@@ -312,88 +443,155 @@ impl PreparedBoard3d {
             limits,
             cancel,
         };
-        for segment in &board.segments {
-            cancel.check().map_err(|e| fail(e.into()))?;
-            if let Some(&z) = heights.get(&segment.layer)
-                && only.is_none_or(|layer| layer == segment.layer)
-            {
-                let remaining = builder.remaining()?;
-                let cuts = holes::cutouts(
-                    &holes,
-                    &hole_index,
-                    segment.layer,
-                    segment.bounds(),
-                    preview.chord_mm,
-                    remaining,
-                    cancel,
-                )
-                .map_err(fail)?;
-                if cuts.is_empty() {
-                    builder.add_trace(segment, z, preview.chord_mm)?;
+        let mut eligible_straight = Vec::new();
+        let process_segment = |seg_idx: usize,
+                               segment: &Segment,
+                               z: [f64; 2],
+                               builder: &mut Builder<'_>,
+                               eligible: &mut Vec<usize>|
+         -> Result<(), SolidPrepareError> {
+            let remaining = builder.remaining()?;
+            let cuts = holes::cutouts(
+                holes,
+                hole_index,
+                segment.layer,
+                segment.bounds(),
+                preview.chord_mm,
+                remaining,
+                cancel,
+            )
+            .map_err(fail)?;
+            if cuts.is_empty() {
+                if trace_chain::is_chain_eligible(segment) {
+                    eligible.push(seg_idx);
                 } else {
-                    let remaining = SolidLimits {
-                        max_allocation_bytes: remaining
-                            .max_allocation_bytes
-                            .saturating_sub(super::solid::ring_bytes(&cuts)),
-                        ..remaining
-                    };
-                    let prepared = PreparedSolid::prepare_trace_with_cutouts(
-                        segment,
-                        z,
-                        preview.chord_mm,
-                        &cuts,
-                        remaining,
-                        cancel,
-                    );
-                    builder.add_static(prepared, segment.layer)?;
+                    builder.add_trace(segment, z, preview.chord_mm)?;
                 }
-            }
-        }
-        for zone in &board.zones {
-            cancel.check().map_err(|e| fail(e.into()))?;
-            if let Some(&z) = heights.get(&zone.layer)
-                && only.is_none_or(|layer| layer == zone.layer)
-            {
-                let remaining = builder.remaining()?;
-                let bounds = zone.mesh.ring_bounds.first().copied();
-                let cuts = holes::cutouts(
-                    &holes,
-                    &hole_index,
-                    zone.layer,
-                    bounds,
-                    preview.chord_mm,
-                    remaining,
-                    cancel,
-                )
-                .map_err(fail)?;
+            } else {
                 let remaining = SolidLimits {
                     max_allocation_bytes: remaining
                         .max_allocation_bytes
                         .saturating_sub(super::solid::ring_bytes(&cuts)),
                     ..remaining
                 };
-                let prepared = PreparedSolid::prepare_zone_with_cutouts(
-                    zone,
+                let prepared = PreparedSolid::prepare_trace_with_cutouts(
+                    segment,
                     z,
                     preview.chord_mm,
                     &cuts,
                     remaining,
                     cancel,
                 );
-                builder.add_static(prepared, zone.layer)?;
+                builder.add_static(prepared, segment.layer)?;
+            }
+            Ok(())
+        };
+        let layer_allowed = |layer: LayerId| {
+            only.is_none_or(|l| l == layer) && included.is_none_or(|set| set.contains(&layer))
+        };
+        if let Some(bucket) = bucket {
+            for &seg_idx in &bucket.segments {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let segment = &board.segments[seg_idx];
+                if let Some(&z) = heights.get(&segment.layer) {
+                    process_segment(seg_idx, segment, z, &mut builder, &mut eligible_straight)?;
+                }
+            }
+        } else {
+            for (seg_idx, segment) in board.segments.iter().enumerate() {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                if let Some(&z) = heights.get(&segment.layer)
+                    && layer_allowed(segment.layer)
+                {
+                    process_segment(seg_idx, segment, z, &mut builder, &mut eligible_straight)?;
+                }
             }
         }
-        for pin in &board.pins {
+        let (chained, singletons) = trace_chain::build_trace_chains(
+            &board.segments,
+            &eligible_straight,
+            &heights,
+            builder.origin,
+            preview.chord_mm,
+        );
+        for built in chained {
             cancel.check().map_err(|e| fail(e.into()))?;
-            let placement = PadPlacement {
-                at: pin.at,
-                angle: pin.angle,
-                mirrored: pin.mirrored,
+            builder.add_prebuilt_static(
+                built.meta,
+                built.bounds,
+                built.mesh,
+                &built.edge_lines,
+                built.layer,
+            )?;
+        }
+        for idx in singletons {
+            cancel.check().map_err(|e| fail(e.into()))?;
+            let segment = &board.segments[idx];
+            if let Some(&z) = heights.get(&segment.layer) {
+                builder.add_trace(segment, z, preview.chord_mm)?;
+            }
+        }
+        let process_zone = |zone: &pomelo_core::model::Zone,
+                            z: [f64; 2],
+                            builder: &mut Builder<'_>|
+         -> Result<(), SolidPrepareError> {
+            let remaining = builder.remaining()?;
+            let bounds = zone.mesh.ring_bounds.first().copied();
+            let cuts = holes::cutouts(
+                holes,
+                hole_index,
+                zone.layer,
+                bounds,
+                preview.chord_mm,
+                remaining,
+                cancel,
+            )
+            .map_err(fail)?;
+            let remaining = SolidLimits {
+                max_allocation_bytes: remaining
+                    .max_allocation_bytes
+                    .saturating_sub(super::solid::ring_bytes(&cuts)),
+                ..remaining
             };
-            for pad in &pin.pads {
-                if let Some(&z) = heights.get(&pad.layer)
-                    && only.is_none_or(|layer| layer == pad.layer)
+            let prepared = PreparedSolid::prepare_zone_with_cutouts(
+                zone,
+                z,
+                preview.chord_mm,
+                &cuts,
+                remaining,
+                cancel,
+            );
+            builder.add_static(prepared, zone.layer)
+        };
+        if let Some(bucket) = bucket {
+            for &zone_idx in &bucket.zones {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let zone = &board.zones[zone_idx];
+                if let Some(&z) = heights.get(&zone.layer) {
+                    process_zone(zone, z, &mut builder)?;
+                }
+            }
+        } else {
+            for zone in &board.zones {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                if let Some(&z) = heights.get(&zone.layer)
+                    && layer_allowed(zone.layer)
                 {
+                    process_zone(zone, z, &mut builder)?;
+                }
+            }
+        }
+        if let Some(bucket) = bucket {
+            for &(pin_idx, pad_idx) in &bucket.pin_pads {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let pin = &board.pins[pin_idx];
+                let pad = &pin.pads[pad_idx];
+                if let Some(&z) = heights.get(&pad.layer) {
+                    let placement = PadPlacement {
+                        at: pin.at,
+                        angle: pin.angle,
+                        mirrored: pin.mirrored,
+                    };
                     builder.add_pad(
                         PadSolidSource {
                             object: SelectedObject::Pin(pin.id),
@@ -407,9 +605,36 @@ impl PreparedBoard3d {
                     )?;
                 }
             }
+        } else {
+            for pin in &board.pins {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let placement = PadPlacement {
+                    at: pin.at,
+                    angle: pin.angle,
+                    mirrored: pin.mirrored,
+                };
+                for pad in &pin.pads {
+                    if let Some(&z) = heights.get(&pad.layer)
+                        && layer_allowed(pad.layer)
+                    {
+                        builder.add_pad(
+                            PadSolidSource {
+                                object: SelectedObject::Pin(pin.id),
+                                net: pin.net,
+                                pad,
+                                placement,
+                                drill: pin.drill_shape.pad().map(|_| pin.drill_shape.clone()),
+                            },
+                            z,
+                            preview.chord_mm,
+                        )?;
+                    }
+                }
+            }
         }
-        for via in &board.vias {
-            cancel.check().map_err(|e| fail(e.into()))?;
+        let add_via_body = |via: &pomelo_core::model::Via,
+                            builder: &mut Builder<'_>|
+         -> Result<(), SolidPrepareError> {
             let placement = PadPlacement {
                 at: via.at,
                 angle: via.angle,
@@ -419,10 +644,71 @@ impl PreparedBoard3d {
                 .start_layer
                 .zip(via.end_layer)
                 .and_then(|(a, b)| Some((a, b, *heights.get(&a)?, *heights.get(&b)?)));
-            for pad in via.pads.iter() {
-                if let Some(&z) = heights.get(&pad.layer)
-                    && only.is_none_or(|layer| layer == pad.layer)
-                {
+            if let Some((a, b, za, zb)) = span {
+                let z = [za[0].min(zb[0]), za[1].max(zb[1])];
+                let thickness = z[1] - z[0];
+                let z_local = [0.0, thickness];
+                let mut key = [0_u64; 16];
+                key[..7].copy_from_slice(&[
+                    2,
+                    via.drill_shape.width.to_bits(),
+                    via.drill_shape.height.to_bits(),
+                    preview.plating_mm.to_bits(),
+                    thickness.to_bits(),
+                    0,
+                    u64::from(via.drill_shape.rectangular),
+                ]);
+                key[7] = via
+                    .drill_shape
+                    .custom
+                    .as_ref()
+                    .map_or(0, |c| std::sync::Arc::as_ptr(c) as u64);
+                key[8] = u64::from(via.drill_shape.custom.is_some() && via.mirrored);
+                let meta = Identity {
+                    object: SelectedObject::Via(via.id),
+                    layers: MemberLayers::Span(a, b),
+                    net: via.net,
+                    extension: 0.0,
+                    z_offset: z[0],
+                    smooth_round: via.drill_shape.custom.is_none()
+                        && !via.drill_shape.rectangular
+                        && via.drill_shape.width == via.drill_shape.height,
+                    placement: PadPlacement {
+                        mirrored: false,
+                        ..placement
+                    },
+                };
+                builder.add_shared(key, meta, |limits| {
+                    PreparedSolid::prepare_via_body(
+                        via,
+                        ViaWallSpan {
+                            z: z_local,
+                            layers: [a, b],
+                            plating_thickness_mm: preview.plating_mm,
+                        },
+                        preview.chord_mm,
+                        limits,
+                        cancel,
+                    )
+                })
+            } else {
+                builder.warning(SolidPrepareError::Geometry {
+                    object: SelectedObject::Via(via.id),
+                    source: SolidError::Unsupported("PREVIEW_VIA_SPAN"),
+                })
+            }
+        };
+        if let Some(bucket) = bucket {
+            for &(via_idx, pad_idx) in &bucket.via_pads {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let via = &board.vias[via_idx];
+                let pad = &via.pads[pad_idx];
+                if let Some(&z) = heights.get(&pad.layer) {
+                    let placement = PadPlacement {
+                        at: via.at,
+                        angle: via.angle,
+                        mirrored: via.mirrored,
+                    };
                     builder.add_pad(
                         PadSolidSource {
                             object: SelectedObject::Via(via.id),
@@ -436,112 +722,104 @@ impl PreparedBoard3d {
                     )?;
                 }
             }
-            if via.drill_shape.plated
-                && via.drill_shape.pad().is_some()
-                && only.is_none_or(|layer| layer == span.map_or(layers[0], |s| s.0))
-            {
-                if let Some((a, b, za, zb)) = span {
-                    let z = [za[0].min(zb[0]), za[1].max(zb[1])];
-                    let mut key = [0_u64; 16];
-                    key[..7].copy_from_slice(&[
-                        2,
-                        via.drill_shape.width.to_bits(),
-                        via.drill_shape.height.to_bits(),
-                        preview.plating_mm.to_bits(),
-                        z[0].to_bits(),
-                        z[1].to_bits(),
-                        u64::from(via.drill_shape.rectangular),
-                    ]);
-                    key[7] = via
-                        .drill_shape
-                        .custom
-                        .as_ref()
-                        .map_or(0, |c| std::sync::Arc::as_ptr(c) as u64);
-                    key[8] = u64::from(via.drill_shape.custom.is_some() && via.mirrored);
-                    let meta = Identity {
-                        object: SelectedObject::Via(via.id),
-                        layers: MemberLayers::Span(a, b),
-                        net: via.net,
-                        extension: 0.0,
-                        smooth_round: via.drill_shape.custom.is_none()
-                            && !via.drill_shape.rectangular
-                            && via.drill_shape.width == via.drill_shape.height,
-                        placement: PadPlacement {
-                            mirrored: false,
-                            ..placement
-                        },
-                    };
-                    builder.add_shared(key, meta, |limits| {
-                        PreparedSolid::prepare_via_body(
-                            via,
-                            ViaWallSpan {
-                                z,
-                                layers: [a, b],
-                                plating_thickness_mm: preview.plating_mm,
+            for &via_idx in &bucket.via_bodies {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                add_via_body(&board.vias[via_idx], &mut builder)?;
+            }
+        } else {
+            for via in &board.vias {
+                cancel.check().map_err(|e| fail(e.into()))?;
+                let placement = PadPlacement {
+                    at: via.at,
+                    angle: via.angle,
+                    mirrored: via.mirrored,
+                };
+                let span = via
+                    .start_layer
+                    .zip(via.end_layer)
+                    .and_then(|(a, b)| Some((a, b, *heights.get(&a)?, *heights.get(&b)?)));
+                for pad in via.pads.iter() {
+                    if let Some(&z) = heights.get(&pad.layer)
+                        && layer_allowed(pad.layer)
+                    {
+                        builder.add_pad(
+                            PadSolidSource {
+                                object: SelectedObject::Via(via.id),
+                                net: via.net,
+                                pad,
+                                placement,
+                                drill: None,
                             },
+                            z,
                             preview.chord_mm,
-                            limits,
-                            cancel,
-                        )
-                    })?;
-                } else {
-                    builder.warning(SolidPrepareError::Geometry {
-                        object: SelectedObject::Via(via.id),
-                        source: SolidError::Unsupported("PREVIEW_VIA_SPAN"),
-                    })?;
+                        )?;
+                    }
+                }
+                let via_included =
+                    included.is_none_or(|set| via.pads.iter().any(|p| set.contains(&p.layer)));
+                if via.drill_shape.plated
+                    && via.drill_shape.pad().is_some()
+                    && via_included
+                    && only.is_none_or(|layer| layer == span.map_or(layers[0], |s| s.0))
+                {
+                    add_via_body(via, &mut builder)?;
                 }
             }
         }
-        if preview.dielectric && only.is_none_or(|layer| layer == layers[0]) {
+        let dielectric_owner = included
+            .and_then(|set| layers.iter().copied().find(|l| set.contains(l)))
+            .unwrap_or(layers[0]);
+        if preview.dielectric
+            && only.is_none_or(|layer| layer == dielectric_owner)
+            && let Some(ring) = outline_ring(board, preview.chord_mm)
+            && let Ok(template_mesh) = pomelo_core::copper::CopperMesh::build(
+                &[ring],
+                &[],
+                &pomelo_core::copper::MeshLimits::default(),
+                cancel,
+            )
+        {
+            let remaining = builder.remaining()?;
+            let shared_cuts = holes::cutouts(
+                holes,
+                hole_index,
+                layers[0],
+                template_mesh.ring_bounds.first().copied(),
+                preview.chord_mm,
+                remaining,
+                cancel,
+            )
+            .map_err(fail)?;
+            let mut zone = pomelo_core::model::Zone {
+                id: pomelo_core::model::ObjectId(u32::MAX),
+                layer: layers[0],
+                net: NetId(0),
+                kind: Default::default(),
+                paths: vec![],
+                mesh: template_mesh,
+            };
             for (gap, pair) in layers.windows(2).enumerate() {
                 cancel.check().map_err(|e| fail(e.into()))?;
                 let (Some(upper), Some(lower)) = (heights.get(&pair[0]), heights.get(&pair[1]))
                 else {
                     continue;
                 };
-                let Some(ring) = outline_ring(board, preview.chord_mm) else {
-                    break;
-                };
                 let remaining = builder.remaining()?;
-                let Ok(mesh) = pomelo_core::copper::CopperMesh::build(
-                    &[ring],
-                    &[],
-                    &pomelo_core::copper::MeshLimits::default(),
-                    cancel,
-                ) else {
-                    break;
-                };
-                let zone = pomelo_core::model::Zone {
-                    id: pomelo_core::model::ObjectId(u32::MAX - gap as u32),
-                    layer: pair[0],
-                    net: NetId(0),
-                    kind: Default::default(),
-                    paths: vec![],
-                    mesh,
-                };
-                let cuts = holes::cutouts(
-                    &holes,
-                    &hole_index,
-                    pair[0],
-                    zone.mesh.ring_bounds.first().copied(),
-                    preview.chord_mm,
-                    remaining,
-                    cancel,
-                )
-                .map_err(fail)?;
                 let remaining = SolidLimits {
                     max_allocation_bytes: remaining
                         .max_allocation_bytes
-                        .saturating_sub(super::solid::ring_bytes(&cuts)),
+                        .saturating_sub(super::solid::ring_bytes(&shared_cuts)),
                     ..remaining
                 };
+                zone.id = pomelo_core::model::ObjectId(u32::MAX - gap as u32);
+                zone.layer = pair[0];
                 let first = builder.sources.len();
                 builder.add_static(
                     PreparedSolid::prepare_zone_with_cutouts(
                         &zone,
                         [lower[1], upper[0]],
                         preview.chord_mm,
-                        &cuts,
+                        &shared_cuts,
                         remaining,
                         cancel,
                     ),
@@ -552,7 +830,7 @@ impl PreparedBoard3d {
                 }
             }
         }
-        builder.finish(layers, preview, only.is_some())
+        builder.finish(layers, preview, only.is_some(), build_spatial_index)
     }
 
     pub fn vertex_count(&self) -> usize {
@@ -566,7 +844,7 @@ impl PreparedBoard3d {
     }
     pub fn upload_bytes(&self) -> usize {
         self.vertex_count() * size_of::<Vertex3d>()
-            + self.index_count() * 4
+            + self.index_count() * size_of::<u16>()
             + self.instance_count() * size_of::<Instance3d>()
     }
     pub fn allocation_bytes(&self) -> usize {
@@ -576,7 +854,7 @@ impl PreparedBoard3d {
                 .iter()
                 .map(|m| {
                     m.vertices.capacity() * size_of::<Vertex3d>()
-                        + m.indices.capacity() * 4
+                        + m.indices.capacity() * size_of::<u16>()
                         + m.round_lods.capacity() * size_of::<RoundLod3d>()
                 })
                 .sum::<usize>()
@@ -604,122 +882,50 @@ impl PreparedBoard3d {
         display: &BoardDisplay,
         options: &MaterialOptions<'_>,
     ) -> Vec<[f32; 4]> {
-        use pomelo_core::display::{CellMode, LayerPrimitive};
-        use pomelo_core::display3d::RenderMode3d;
-        const PRIMARY: [f32; 3] = [1.0, 0.35, 0.05];
-        const SECONDARY: [f32; 3] = [1.0, 0.82, 0.4];
-        const HOVER: [f32; 3] = [0.63, 1.0, 0.85];
-        let colors: BTreeMap<_, _> = board
-            .layers
-            .iter()
-            .map(|l| (l.id, parse_color(&l.color)))
-            .collect();
         let count = self.sources.len() + 1;
-        let mut faces = Vec::with_capacity(count * 2);
-        faces.push([0.0; 4]);
-        let mut edges = Vec::with_capacity(count);
-        edges.push([0.0; 4]);
-        let any_selection = options.selected.is_some()
-            || options.selected_net.is_some()
-            || !options.related.is_empty()
-            || !options.secondary.is_empty();
-        for source in &self.sources {
-            if source.dielectric {
-                const DIELECTRIC: [f32; 3] = [0.36, 0.52, 0.4];
-                let shown = options.show_dielectric;
-                let wire = options.mode == RenderMode3d::Wireframe;
-                let [r, g, b] = DIELECTRIC;
-                faces.push([r, g, b, if shown && !wire { 0.18 } else { 0.0 }]);
-                edges.push([r * 0.8, g * 0.8, b * 0.8, f32::from(shown && wire)]);
-                continue;
-            }
-            let scope: Vec<_> = match source.layers {
-                MemberLayers::Single(l) => vec![l],
-                MemberLayers::Span(a, b) => {
-                    let range = self
-                        .layers
-                        .iter()
-                        .position(|l| *l == a)
-                        .zip(self.layers.iter().position(|l| *l == b));
-                    range.map_or_else(Vec::new, |(a, b)| self.layers[a.min(b)..=a.max(b)].to_vec())
-                }
-                MemberLayers::None => vec![],
-            };
-            let Some(layer) = scope
-                .into_iter()
-                .find(|l| display.object_visible(*l, source.object))
-                .filter(|_| display.net_visible(source.net))
-            else {
-                faces.push([0.0; 4]);
-                edges.push([0.0; 4]);
-                continue;
-            };
-            let (category, kind) = match source.object {
-                SelectedObject::Segment(_) => (DisplayCategory::Trace, LayerPrimitive::Traces),
-                SelectedObject::Pin(_) => (DisplayCategory::Pin, LayerPrimitive::Pads),
-                SelectedObject::Via(_) => (DisplayCategory::Via, LayerPrimitive::Vias),
-                _ => (DisplayCategory::Zone, LayerPrimitive::Copper),
-            };
-            let base = display
-                .appearance
-                .material(layer, category)
-                .unwrap_or_else(|| colors.get(&layer).copied().unwrap_or([0.8, 0.5, 0.15, 1.0]));
-            let mut color = display
-                .appearance
-                .net_material(source.net, category)
-                .map(|c| c.rgba())
-                .unwrap_or_else(|| {
-                    super::colors::copper_color(display.color_mode, base, source.net)
-                });
-            if let Some(&[r, g, b]) = options
-                .group_colors
-                .and_then(|colors| colors.get(&source.object))
-            {
-                color[..3].copy_from_slice(&[r, g, b]);
-            }
-            let alpha = if matches!(source.object, SelectedObject::Zone(_)) {
-                display.copper_opacity
-            } else {
-                display.global_opacity
-            } * display.layer_alpha(layer);
-            let outline = options.mode == RenderMode3d::Wireframe
-                || display.cell_mode(layer, kind) == CellMode::Outline;
-            let mut face = if outline {
-                0.0
-            } else if options.mode == RenderMode3d::Solid {
-                1.0
-            } else {
-                alpha
-            };
-            let mut edge: f32 = if outline { 1.0 } else { 0.0 };
-            let primary = options.selected == Some(source.object)
-                || options.selected_net == Some(source.net)
-                || options.related.contains(&source.object);
-            let secondary = options.secondary.contains(&source.object);
-            if primary || secondary {
-                color[..3].copy_from_slice(if primary { &PRIMARY } else { &SECONDARY });
-                if options.selected_solid {
-                    face = 1.0;
-                }
-                face = face.max(0.6);
-            } else if options.hovered == Some(source.object) {
-                color[..3].copy_from_slice(&HOVER);
-                face = face.max(0.5);
-                edge = edge.max(f32::from(outline));
-            } else if any_selection {
-                face *= options.unselected_opacity;
-                // Lines stay opaque; darken them in proportion instead.
-                let keep = 0.25 + 0.75 * options.unselected_opacity;
-                let rgb = [color[0] * keep, color[1] * keep, color[2] * keep];
-                faces.push([color[0], color[1], color[2], face.clamp(0.0, 1.0)]);
-                edges.push([rgb[0], rgb[1], rgb[2], edge]);
-                continue;
-            }
-            faces.push([color[0], color[1], color[2], face.clamp(0.0, 1.0)]);
-            edges.push([color[0], color[1], color[2], edge]);
+        let mut out = vec![[0.0; 4]; count * 2];
+        let table = MaterialTable::new(&self.layers, board, display, options);
+        let (faces, edges) = out.split_at_mut(count);
+        for (i, source) in self.sources.iter().enumerate() {
+            let (face, edge) = table.eval(source, display, options);
+            faces[i + 1] = face;
+            edges[i + 1] = edge;
         }
-        faces.extend(edges);
-        faces
+        out
+    }
+
+    /// Incrementally update a previously computed material buffer when only
+    /// `options.hovered` changed from `previous_hovered`. Produces output
+    /// bit-identical to [`Self::materials`].
+    pub fn patch_hover_materials(
+        &self,
+        board: &BoardScene,
+        display: &BoardDisplay,
+        options: &MaterialOptions<'_>,
+        previous_hovered: Option<SelectedObject>,
+        previous: &[[f32; 4]],
+    ) -> Vec<[f32; 4]> {
+        let count = self.sources.len() + 1;
+        if previous.len() != count * 2 {
+            return self.materials(board, display, options);
+        }
+        let mut out = previous.to_vec();
+        if previous_hovered == options.hovered {
+            return out;
+        }
+        let table = MaterialTable::new(&self.layers, board, display, options);
+        let (faces, edges) = out.split_at_mut(count);
+        for (i, source) in self.sources.iter().enumerate() {
+            if !source.dielectric
+                && (Some(source.object) == previous_hovered
+                    || Some(source.object) == options.hovered)
+            {
+                let (face, edge) = table.eval(source, display, options);
+                faces[i + 1] = face;
+                edges[i + 1] = edge;
+            }
+        }
+        out
     }
 
     pub fn visible_pages(
@@ -791,10 +997,11 @@ impl PreparedBoard3d {
                         .0
                     {
                         let points = triangle.map(|i| {
-                            let mut p: [f32; 3] = mesh.vertices[i as usize].position[..3]
-                                .try_into()
-                                .unwrap_or([0.0; 3]);
+                            let mut p = mesh.vertices[i as usize].position;
                             p[0] += p[0].signum() * source.extension;
+                            if source.z_offset != 0.0 {
+                                p[2] = (f64::from(p[2]) + source.z_offset) as f32;
+                            }
                             p
                         });
                         if let Some(t) = ray_triangle(origin, direction, points)
@@ -817,28 +1024,30 @@ struct Identity {
     net: NetId,
     placement: PadPlacement,
     extension: f32,
+    z_offset: f64,
     smooth_round: bool,
 }
 struct Group {
     vertices: Vec<Vertex3d>,
-    indices: Vec<u32>,
+    indices: Vec<u16>,
     instances: Vec<Instance3d>,
     sources: Vec<u32>,
     bounds: Option<Bounds3>,
     shared: bool,
+    prototype_key: Option<[u64; 16]>,
     round_lods: Vec<RoundLod3d>,
     /// Feature edges of static sources, computed per source before tiling so
     /// tile and page seams never read as outlines. Unused for shared prototypes.
-    edge_lines: Vec<u32>,
+    edge_lines: Vec<u16>,
 }
 impl Group {
     fn allocation_bytes(&self) -> usize {
         self.vertices.capacity() * size_of::<Vertex3d>()
-            + self.indices.capacity() * 4
+            + self.indices.capacity() * size_of::<u16>()
             + self.instances.capacity() * size_of::<Instance3d>()
             + self.sources.capacity() * 4
             + self.round_lods.capacity() * size_of::<RoundLod3d>()
-            + self.edge_lines.capacity() * 4
+            + self.edge_lines.capacity() * size_of::<u16>()
     }
 }
 struct Builder<'a> {
@@ -914,6 +1123,7 @@ impl Builder<'_> {
             sources: vec![],
             bounds: None,
             shared: false,
+            prototype_key: None,
             round_lods: vec![],
             edge_lines: vec![],
         });
@@ -940,6 +1150,7 @@ impl Builder<'_> {
             bounds,
             transform,
             extension: meta.extension,
+            z_offset: meta.z_offset,
             parts: self.parts.len()..self.parts.len(),
             dielectric: false,
         });
@@ -967,12 +1178,14 @@ impl Builder<'_> {
         if !extension.is_finite() {
             return Err(Self::error(SolidError::Invalid("INSTANCE_EXTENSION")));
         }
+        let thickness = z[1] - z[0];
+        let z_local = [0.0, thickness];
         let mut key = [0; 16];
         key[..5].copy_from_slice(&[
             3,
             segment.width.to_bits(),
-            z[0].to_bits(),
-            z[1].to_bits(),
+            thickness.to_bits(),
+            0,
             tolerance.to_bits(),
         ]);
         let meta = Identity {
@@ -988,6 +1201,7 @@ impl Builder<'_> {
                 mirrored: false,
             },
             extension,
+            z_offset: z[0],
             smooth_round: false,
         };
         let cancel = self.cancel;
@@ -998,7 +1212,7 @@ impl Builder<'_> {
                 b: Point::new(half, 0.0),
                 ..segment.clone()
             };
-            PreparedSolid::prepare_trace(&prototype, z, tolerance, limits, cancel)
+            PreparedSolid::prepare_trace(&prototype, z_local, tolerance, limits, cancel)
         })
     }
 
@@ -1018,6 +1232,8 @@ impl Builder<'_> {
         };
         let d = source.drill.as_ref().unwrap_or(&empty_drill);
         let center = Point::new(-p.offset.x, -p.offset.y).rotate(-source.placement.angle);
+        let thickness = z[1] - z[0];
+        let z_local = [0.0, thickness];
         let key = [
             1,
             u64::from(p.kind.0),
@@ -1041,8 +1257,8 @@ impl Builder<'_> {
             } else {
                 0
             },
-            z[0].to_bits(),
-            z[1].to_bits(),
+            thickness.to_bits(),
+            0,
             u64::from(d.rectangular),
             d.custom
                 .as_ref()
@@ -1056,6 +1272,7 @@ impl Builder<'_> {
                 && matches!(p.kind.0, 2 | 25)
                 && source.drill.is_none(),
             extension: 0.0,
+            z_offset: z[0],
             placement: PadPlacement {
                 at: Point::new(
                     source.placement.at.x + p.offset.x,
@@ -1067,8 +1284,231 @@ impl Builder<'_> {
         };
         let cancel = self.cancel;
         self.add_shared(key, meta, |limits| {
-            PreparedSolid::prepare_pad(source, z, tolerance, limits, cancel)
+            PreparedSolid::prepare_pad(source, z_local, tolerance, limits, cancel)
         })
+    }
+}
+
+struct LayerStyle {
+    id: LayerId,
+    alpha: f32,
+    visible: [bool; 4],
+    outline: [bool; 4],
+    base: [[f32; 4]; 4],
+}
+
+struct MaterialTable {
+    layers: Vec<LayerStyle>,
+    any_selection: bool,
+    has_hidden_nets: bool,
+    has_net_colors: bool,
+    has_related: bool,
+    has_secondary: bool,
+    has_group_colors: bool,
+    dielectric_face: [f32; 4],
+    dielectric_edge: [f32; 4],
+}
+
+impl MaterialTable {
+    const PRIMARY: [f32; 3] = [1.0, 0.35, 0.05];
+    const SECONDARY: [f32; 3] = [1.0, 0.82, 0.4];
+    const HOVER: [f32; 3] = [0.63, 1.0, 0.85];
+
+    fn new(
+        scene_layers: &[LayerId],
+        board: &BoardScene,
+        display: &BoardDisplay,
+        options: &MaterialOptions<'_>,
+    ) -> Self {
+        use pomelo_core::display::{CellMode, LayerPrimitive};
+        use pomelo_core::display3d::RenderMode3d;
+        const CATS: [(DisplayCategory, LayerPrimitive); 4] = [
+            (DisplayCategory::Trace, LayerPrimitive::Traces),
+            (DisplayCategory::Pin, LayerPrimitive::Pads),
+            (DisplayCategory::Via, LayerPrimitive::Vias),
+            (DisplayCategory::Zone, LayerPrimitive::Copper),
+        ];
+        let mut board_colors: HashMap<LayerId, [f32; 4]> =
+            HashMap::with_capacity(board.layers.len());
+        for l in &board.layers {
+            board_colors.insert(l.id, parse_color(&l.color));
+        }
+        let wire = options.mode == RenderMode3d::Wireframe;
+        let layers = scene_layers
+            .iter()
+            .map(|&id| {
+                let fallback = board_colors
+                    .get(&id)
+                    .copied()
+                    .unwrap_or([0.8, 0.5, 0.15, 1.0]);
+                let mut visible = [false; 4];
+                let mut outline = [false; 4];
+                let mut base = [[0.0; 4]; 4];
+                for (slot, &(category, kind)) in CATS.iter().enumerate() {
+                    visible[slot] = match slot {
+                        0 => display.primitive_visible(id, LayerPrimitive::Traces),
+                        1 => display.primitive_visible(id, LayerPrimitive::Pads),
+                        2 => display.primitive_visible(id, LayerPrimitive::Vias),
+                        _ => {
+                            display.show_copper
+                                && display.primitive_visible(id, LayerPrimitive::Copper)
+                        }
+                    };
+                    outline[slot] = wire || display.cell_mode(id, kind) == CellMode::Outline;
+                    base[slot] = display
+                        .appearance
+                        .material(id, category)
+                        .unwrap_or(fallback);
+                }
+                LayerStyle {
+                    id,
+                    alpha: display.layer_alpha(id),
+                    visible,
+                    outline,
+                    base,
+                }
+            })
+            .collect();
+        const DIELECTRIC: [f32; 3] = [0.36, 0.52, 0.4];
+        let shown = options.show_dielectric;
+        let [r, g, b] = DIELECTRIC;
+        Self {
+            layers,
+            any_selection: options.selected.is_some()
+                || options.selected_net.is_some()
+                || !options.related.is_empty()
+                || !options.secondary.is_empty(),
+            has_hidden_nets: !display.hidden_nets.is_empty(),
+            has_net_colors: !display.appearance.hide_net_colors
+                && !display.appearance.nets.is_empty(),
+            has_related: !options.related.is_empty(),
+            has_secondary: !options.secondary.is_empty(),
+            has_group_colors: options.group_colors.is_some_and(|m| !m.is_empty()),
+            dielectric_face: [r, g, b, if shown && !wire { 0.18 } else { 0.0 }],
+            dielectric_edge: [r * 0.8, g * 0.8, b * 0.8, f32::from(shown && wire)],
+        }
+    }
+
+    #[inline]
+    fn find_layer(&self, id: LayerId) -> Option<usize> {
+        self.layers.iter().position(|l| l.id == id)
+    }
+
+    #[inline]
+    fn eval(
+        &self,
+        source: &Source3d,
+        display: &BoardDisplay,
+        options: &MaterialOptions<'_>,
+    ) -> ([f32; 4], [f32; 4]) {
+        use pomelo_core::display3d::RenderMode3d;
+        if source.dielectric {
+            return (self.dielectric_face, self.dielectric_edge);
+        }
+        if self.has_hidden_nets && !display.net_visible(source.net) {
+            return ([0.0; 4], [0.0; 4]);
+        }
+        let (slot, category, fast_visible) = match source.object {
+            SelectedObject::Segment(_) => (0usize, DisplayCategory::Trace, true),
+            SelectedObject::Pin(_) => (1, DisplayCategory::Pin, true),
+            SelectedObject::Via(_) => (2, DisplayCategory::Via, true),
+            SelectedObject::Zone(_) => (3, DisplayCategory::Zone, true),
+            _ => (3, DisplayCategory::Zone, false),
+        };
+        let style_idx = match source.layers {
+            MemberLayers::Single(l) => self.find_layer(l).filter(|&idx| {
+                if fast_visible {
+                    self.layers[idx].visible[slot]
+                } else {
+                    display.object_visible(l, source.object)
+                }
+            }),
+            MemberLayers::Span(a, b) => {
+                self.find_layer(a)
+                    .zip(self.find_layer(b))
+                    .and_then(|(ia, ib)| {
+                        let lo = ia.min(ib);
+                        let hi = ia.max(ib);
+                        (lo..=hi).find(|&idx| {
+                            if fast_visible {
+                                self.layers[idx].visible[slot]
+                            } else {
+                                display.object_visible(self.layers[idx].id, source.object)
+                            }
+                        })
+                    })
+            }
+            MemberLayers::None => None,
+        };
+        let Some(idx) = style_idx else {
+            return ([0.0; 4], [0.0; 4]);
+        };
+        let style = &self.layers[idx];
+        let base = style.base[slot];
+        let mut color = if self.has_net_colors {
+            display
+                .appearance
+                .net_material(source.net, category)
+                .map(|c| c.rgba())
+                .unwrap_or_else(|| {
+                    super::colors::copper_color(display.color_mode, base, source.net)
+                })
+        } else {
+            super::colors::copper_color(display.color_mode, base, source.net)
+        };
+        if self.has_group_colors
+            && let Some(&[r, g, b]) = options
+                .group_colors
+                .and_then(|colors| colors.get(&source.object))
+        {
+            color[..3].copy_from_slice(&[r, g, b]);
+        }
+        let alpha = if slot == 3 && matches!(source.object, SelectedObject::Zone(_)) {
+            display.copper_opacity
+        } else {
+            display.global_opacity
+        } * style.alpha;
+        let outline = style.outline[slot];
+        let mut face = if outline {
+            0.0
+        } else if options.mode == RenderMode3d::Solid {
+            1.0
+        } else {
+            alpha
+        };
+        let mut edge: f32 = if outline { 1.0 } else { 0.0 };
+        let primary = options.selected == Some(source.object)
+            || options.selected_net == Some(source.net)
+            || (self.has_related && options.related.contains(&source.object));
+        let secondary = self.has_secondary && options.secondary.contains(&source.object);
+        if primary || secondary {
+            color[..3].copy_from_slice(if primary {
+                &Self::PRIMARY
+            } else {
+                &Self::SECONDARY
+            });
+            if options.selected_solid {
+                face = 1.0;
+            }
+            face = face.max(0.6);
+        } else if options.hovered == Some(source.object) {
+            color[..3].copy_from_slice(&Self::HOVER);
+            face = face.max(0.5);
+            edge = edge.max(f32::from(outline));
+        } else if self.any_selection {
+            face *= options.unselected_opacity;
+            // Lines stay opaque; darken them in proportion instead.
+            let keep = 0.25 + 0.75 * options.unselected_opacity;
+            let rgb = [color[0] * keep, color[1] * keep, color[2] * keep];
+            return (
+                [color[0], color[1], color[2], face.clamp(0.0, 1.0)],
+                [rgb[0], rgb[1], rgb[2], edge],
+            );
+        }
+        (
+            [color[0], color[1], color[2], face.clamp(0.0, 1.0)],
+            [color[0], color[1], color[2], edge],
+        )
     }
 }
 
@@ -1428,7 +1868,15 @@ pub fn layer_subset(
             .vias
             .iter()
             .filter(|v| pin_pads(&v.pads))
-            .cloned()
+            .map(|v| pomelo_core::model::Via {
+                pads: v
+                    .pads
+                    .iter()
+                    .filter(|pad| layers.contains(&pad.layer))
+                    .cloned()
+                    .collect(),
+                ..v.clone()
+            })
             .collect(),
         zones: board
             .zones

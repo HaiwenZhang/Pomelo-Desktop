@@ -843,7 +843,7 @@ fn parallel_preparation_preserves_geometry_ownership_and_empty_layer_warnings() 
             assert!(instance.owner[0] as usize <= parallel.sources.len());
         }
         for vertex in &mesh.vertices {
-            assert!(vertex.owner[0] as usize <= parallel.sources.len());
+            assert!(vertex.owner as usize <= parallel.sources.len());
         }
         for &id in &page.sources {
             let source = &parallel.sources[id as usize - 1];
@@ -854,29 +854,25 @@ fn parallel_preparation_preserves_geometry_ownership_and_empty_layer_warnings() 
             );
         }
     }
-    // Tiny per-layer shares must fall back without discarding geometry. The full
-    // serial allowance can still hold this board.
-    let budget = serial.allocation_bytes() * 2 + 128 * 1024;
-    let constrained = PreparedBoard3d::preview_with_workers(
-        &input,
-        PreviewStackup::default(),
-        SolidLimits {
-            max_allocation_bytes: budget,
-            ..Default::default()
-        },
-        &cancel,
-        4,
-    )
-    .unwrap();
-    assert_eq!(signature(&serial), signature(&constrained));
-    assert_eq!(
-        serial.sources.iter().map(|s| s.object).collect::<Vec<_>>(),
-        constrained
-            .sources
-            .iter()
-            .map(|s| s.object)
-            .collect::<Vec<_>>()
-    );
+    // Tight budgets must still produce identical geometry within the limit (falling
+    // back to serial when per-worker shares cannot fit).
+    let budget = serial.allocation_bytes() * 5 / 4 + 128 * 1024;
+    for workers in [2usize, 4] {
+        let constrained = PreparedBoard3d::preview_with_workers(
+            &input,
+            PreviewStackup::default(),
+            SolidLimits {
+                max_allocation_bytes: budget,
+                ..Default::default()
+            },
+            &cancel,
+            workers,
+        )
+        .unwrap();
+        assert!(constrained.allocation_bytes() <= budget);
+        assert_eq!(signature(&serial), signature(&constrained));
+        assert_eq!(constrained.warning_count, serial.warning_count);
+    }
     cancel.cancel();
     assert!(
         PreparedBoard3d::preview_with_workers(
@@ -924,10 +920,10 @@ fn round_instance_shading_does_not_smooth_rectangular_or_custom_vias() {
                 pomelo_core::selection::MemberLayers::Span(_, _)
             ) {
                 if source.object == SelectedObject::Via(board.vias[0].id) {
-                    assert_eq!(instance.owner[3], 1);
+                    assert!(instance.is_smooth_round());
                     round += 1;
                 } else {
-                    assert_eq!(instance.owner[3], 0);
+                    assert!(!instance.is_smooth_round());
                     flat += 1;
                 }
             }
@@ -1153,4 +1149,653 @@ fn large_zones_split_into_tiles_outline_only_their_boundary() {
         }
     }
     assert!(lines > 0);
+}
+
+fn top_face_area_2d(board: &PreparedBoard3d) -> f64 {
+    let z_top = board.bounds.max[2] as f32;
+    let mut area = 0.0_f64;
+    for page in &board.pages {
+        let mesh = &board.meshes[page.mesh];
+        let tri_end = mesh.fine_index_count();
+        for inst in &page.instances {
+            let [tx, ty, c, s] = inst.transform.map(f64::from);
+            let ext = if inst.is_capsule() {
+                f64::from(f32::from_bits(inst.owner[2]))
+            } else {
+                0.0
+            };
+            let world_xy = |v: [f32; 3]| {
+                let mut x = f64::from(v[0]);
+                if ext != 0.0 {
+                    x += x.signum() * ext;
+                }
+                let y = f64::from(v[1]);
+                (c * x - s * y + tx, s * x + c * y + ty)
+            };
+            for tri in mesh.indices[..tri_end].as_chunks::<3>().0 {
+                let a = mesh.vertices[tri[0] as usize].position;
+                let b = mesh.vertices[tri[1] as usize].position;
+                let d = mesh.vertices[tri[2] as usize].position;
+                if (a[2] - z_top).abs() < 1e-4
+                    && (b[2] - z_top).abs() < 1e-4
+                    && (d[2] - z_top).abs() < 1e-4
+                {
+                    let (ax, ay) = world_xy(a);
+                    let (bx, by) = world_xy(b);
+                    let (dx, dy) = world_xy(d);
+                    area += 0.5 * ((bx - ax) * (dy - ay) - (by - ay) * (dx - ax)).abs();
+                }
+            }
+        }
+    }
+    area
+}
+
+#[test]
+fn chained_same_width_traces_eliminate_joint_overlap_and_preserve_per_segment_picking() {
+    let mut input = source();
+    input.pins.clear();
+    input.vias.clear();
+    input.zones.clear();
+    input.bounds = Bounds {
+        min: Point::new(-2.0, -2.0),
+        max: Point::new(14.0, 10.0),
+    };
+    let make_seg = |id: u32, a: (f64, f64), b: (f64, f64)| Segment {
+        id: ObjectId(id),
+        track_id: ObjectId(100),
+        layer: LayerId(0),
+        net: NetId(1),
+        a: Point::new(a.0, a.1),
+        b: Point::new(b.0, b.1),
+        width: 1.0,
+        arc: None,
+        bond_wire: None,
+    };
+    // 4-segment chain: collinear at (4,0), 90 deg left at (8,0), 45 deg right at (8,4).
+    input.segments = vec![
+        make_seg(1, (0.0, 0.0), (4.0, 0.0)),
+        make_seg(2, (4.0, 0.0), (8.0, 0.0)),
+        make_seg(3, (8.0, 0.0), (8.0, 4.0)),
+        make_seg(4, (8.0, 4.0), (11.0, 7.0)),
+    ];
+    let board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup::default(),
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(board.warning_count, 0);
+    assert_eq!(board.sources.len(), 4);
+
+    // Exact analytical union area (w = 1.0, r = 0.5):
+    // seg1(4) + seg2(4) + seg3(4) + seg4(3*sqrt(2)) = 16.24264 mm of centerline
+    // Minus inner miter overlap at 90 deg (-r^2 * tan(45°) + outer quarter arc r^2*pi/4 = r^2*(pi/4 - 1))
+    // Minus inner miter overlap at 45 deg (r^2*(pi/8 - tan(22.5°)))
+    // Plus two free semicircle caps (+pi*r^2)
+    let r = 0.5_f64;
+    let total_len = 4.0 + 4.0 + 4.0 + (3.0_f64).hypot(3.0);
+    let corner_90 = r * r * (std::f64::consts::FRAC_PI_4 - 1.0);
+    let corner_45 = r * r * (std::f64::consts::FRAC_PI_8 - (std::f64::consts::FRAC_PI_8).tan());
+    let caps = std::f64::consts::PI * r * r;
+    let expected_union_area = total_len * 1.0 + corner_90 + corner_45 + caps;
+    let actual_area = top_face_area_2d(&board);
+    // Overlapping capsules would add ~3 * pi * r^2 = +2.356 mm^2 of extra area.
+    assert!(
+        (actual_area - expected_union_area).abs() < 0.03,
+        "actual top area {actual_area:.4} != exact union area {expected_union_area:.4} (would be {:.4} with capsule discs)",
+        total_len + 4.0 * caps
+    );
+
+    // No outline edge may cross through the interior of any joint (4,0), (8,0), (8,4).
+    let joints = [(4.0_f64, 0.0_f64), (8.0, 0.0), (8.0, 4.0)];
+    let mut edge_count = 0usize;
+    for mesh in &board.meshes {
+        let edges = &mesh.indices[mesh.edges.start as usize..mesh.edges.end as usize];
+        for line in edges.as_chunks::<2>().0 {
+            let a = mesh.vertices[line[0] as usize].position;
+            let b = mesh.vertices[line[1] as usize].position;
+            let mx = f64::from(a[0] + b[0]) * 0.5 + board.origin.x;
+            let my = f64::from(a[1] + b[1]) * 0.5 + board.origin.y;
+            for &(jx, jy) in &joints {
+                let dist = (mx - jx).hypot(my - jy);
+                assert!(
+                    dist > 0.35,
+                    "unexpected interior seam/disc edge with midpoint ({mx:.3}, {my:.3}) near joint ({jx}, {jy})"
+                );
+            }
+            edge_count += 1;
+        }
+    }
+    assert!(edge_count > 0);
+
+    // Every original segment keeps its own pickable identity.
+    let display = BoardDisplay::default();
+    let materials = board.materials(&input, &display, &MaterialOptions::plain());
+    for (x, y, expected_id) in [(2.0, 0.0, 1), (6.0, 0.0, 2), (8.0, 2.0, 3), (9.5, 5.5, 4)] {
+        let ray = PickRay3d {
+            origin: [x, y, 5.0],
+            direction: [0.0, 0.0, -1.0],
+            length: 10.0,
+        };
+        assert_eq!(
+            board.pick(ray, &materials, pomelo_core::picking::PickFilter::default()),
+            Some(SelectedObject::Segment(ObjectId(expected_id))),
+            "ray at ({x}, {y}) must pick Segment({expected_id})"
+        );
+    }
+}
+
+#[test]
+fn closed_loop_traces_and_different_net_or_width_joints_behave_correctly() {
+    let mut input = source();
+    input.pins.clear();
+    input.vias.clear();
+    input.zones.clear();
+    input.bounds = Bounds {
+        min: Point::new(-2.0, -2.0),
+        max: Point::new(20.0, 10.0),
+    };
+    let make_seg = |id: u32, net: u32, width: f64, a: (f64, f64), b: (f64, f64)| Segment {
+        id: ObjectId(id),
+        track_id: ObjectId(id),
+        layer: LayerId(0),
+        net: NetId(net),
+        a: Point::new(a.0, a.1),
+        b: Point::new(b.0, b.1),
+        width,
+        arc: None,
+        bond_wire: None,
+    };
+
+    // Closed 4x4 square loop of width 1.0 mm (r = 0.5).
+    input.segments = vec![
+        make_seg(1, 1, 1.0, (0.0, 0.0), (4.0, 0.0)),
+        make_seg(2, 1, 1.0, (4.0, 0.0), (4.0, 4.0)),
+        make_seg(3, 1, 1.0, (4.0, 4.0), (0.0, 4.0)),
+        make_seg(4, 1, 1.0, (0.0, 4.0), (0.0, 0.0)),
+    ];
+    let loop_board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup::default(),
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(loop_board.warning_count, 0);
+    assert_eq!(loop_board.sources.len(), 4);
+    // Exact area of 4x4 centerline rounded-outer square of width 1.0:
+    // 4 * 4.0 * 1.0 + 4 * 0.25 * (pi/4 - 1) = 16 + pi/4 - 1 = 15.7854 mm^2.
+    let expected_loop_area = 16.0 + std::f64::consts::FRAC_PI_4 - 1.0;
+    let actual_loop_area = top_face_area_2d(&loop_board);
+    assert!(
+        (actual_loop_area - expected_loop_area).abs() < 0.03,
+        "closed loop area {actual_loop_area:.4} != {expected_loop_area:.4}"
+    );
+
+    // Touching segments with different widths or different nets remain separate capsules.
+    input.segments = vec![
+        make_seg(10, 1, 0.2, (10.0, 0.0), (14.0, 0.0)),
+        make_seg(11, 1, 0.4, (14.0, 0.0), (18.0, 0.0)),
+        make_seg(12, 2, 0.4, (18.0, 0.0), (18.0, 4.0)),
+    ];
+    let diff_board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup::default(),
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(diff_board.warning_count, 0);
+    assert_eq!(diff_board.sources.len(), 3);
+    assert_eq!(diff_board.instance_count(), 3);
+}
+
+#[test]
+fn arc_line_and_arc_arc_chains_eliminate_joint_discs_and_preserve_picking() {
+    use pomelo_core::model::Arc;
+    let mut input = source();
+    input.pins.clear();
+    input.vias.clear();
+    input.zones.clear();
+    input.bounds = Bounds {
+        min: Point::new(-2.0, -2.0),
+        max: Point::new(16.0, 12.0),
+    };
+    let w = 1.0_f64;
+    let r = w * 0.5;
+    let arc_r = 2.0_f64;
+    // Line (0,0)->(4,0) -> tangent 90° CCW arc centered at (4,2) to (6,2)
+    // -> tangent 90° CW arc centered at (8,2) from (6,2) to (8,4) -> tangent line (8,4)->(12,4).
+    input.segments = vec![
+        Segment {
+            id: ObjectId(1),
+            track_id: ObjectId(10),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(0.0, 0.0),
+            b: Point::new(4.0, 0.0),
+            width: w,
+            arc: None,
+            bond_wire: None,
+        },
+        Segment {
+            id: ObjectId(2),
+            track_id: ObjectId(10),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(4.0, 0.0),
+            b: Point::new(6.0, 2.0),
+            width: w,
+            arc: Some(Arc {
+                center: Point::new(4.0, 2.0),
+                radius: arc_r,
+                start: -std::f64::consts::FRAC_PI_2,
+                sweep: std::f64::consts::FRAC_PI_2,
+            }),
+            bond_wire: None,
+        },
+        // Store reversed orientation in source to verify chain reversal works for arcs too!
+        Segment {
+            id: ObjectId(3),
+            track_id: ObjectId(10),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(8.0, 4.0),
+            b: Point::new(6.0, 2.0),
+            width: w,
+            arc: Some(Arc {
+                center: Point::new(8.0, 2.0),
+                radius: arc_r,
+                start: std::f64::consts::FRAC_PI_2,
+                sweep: std::f64::consts::FRAC_PI_2,
+            }),
+            bond_wire: None,
+        },
+        Segment {
+            id: ObjectId(4),
+            track_id: ObjectId(10),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(8.0, 4.0),
+            b: Point::new(12.0, 4.0),
+            width: w,
+            arc: None,
+            bond_wire: None,
+        },
+    ];
+    let board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup::default(),
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(board.warning_count, 0);
+    assert_eq!(board.sources.len(), 4);
+
+    // Exact analytical union area:
+    // Line 1 (4*1) + 90° arc (pi/2 * 2 * 1) + 90° arc (pi/2 * 2 * 1) + Line 4 (4*1) + 2 free caps (pi*r^2)
+    // = 8 + 2*pi + 0.25*pi = 8 + 2.25*pi = 15.0686 mm^2.
+    // With unchained round-capped arcs/lines, 3 overlapping joint discs would add +3*pi*r^2 = +2.356 mm^2!
+    let expected_area = 8.0 + 2.0 * std::f64::consts::PI * 1.0 + std::f64::consts::PI * r * r;
+    let actual_area = top_face_area_2d(&board);
+    assert!(
+        (actual_area - expected_area).abs() < 0.05,
+        "arc-line/arc-arc top area {actual_area:.4} != exact union {expected_area:.4} (discs would give {:.4})",
+        expected_area + 3.0 * std::f64::consts::PI * r * r
+    );
+
+    // Zero interior seam edges near the 3 joints: (4,0) line-arc, (6,2) arc-arc, (8,4) arc-line.
+    let joints = [(4.0_f64, 0.0_f64), (6.0, 2.0), (8.0, 4.0)];
+    for mesh in &board.meshes {
+        let edges = &mesh.indices[mesh.edges.start as usize..mesh.edges.end as usize];
+        for line in edges.as_chunks::<2>().0 {
+            let a = mesh.vertices[line[0] as usize].position;
+            let b = mesh.vertices[line[1] as usize].position;
+            let mx = f64::from(a[0] + b[0]) * 0.5 + board.origin.x;
+            let my = f64::from(a[1] + b[1]) * 0.5 + board.origin.y;
+            for &(jx, jy) in &joints {
+                let dist = (mx - jx).hypot(my - jy);
+                assert!(
+                    dist > 0.35,
+                    "unexpected interior seam/disc edge with midpoint ({mx:.3}, {my:.3}) near joint ({jx}, {jy})"
+                );
+            }
+        }
+    }
+
+    // Per-segment picking hits each original segment (line 1, arc 2, reversed arc 3, line 4).
+    let display = BoardDisplay::default();
+    let materials = board.materials(&input, &display, &MaterialOptions::plain());
+    let arc2_mid = (
+        4.0 + arc_r * (-std::f64::consts::FRAC_PI_4).cos(),
+        2.0 + arc_r * (-std::f64::consts::FRAC_PI_4).sin(),
+    );
+    let arc3_mid = (
+        8.0 + arc_r * (3.0 * std::f64::consts::FRAC_PI_4).cos(),
+        2.0 + arc_r * (3.0 * std::f64::consts::FRAC_PI_4).sin(),
+    );
+    for (x, y, expected_id) in [
+        (2.0, 0.0, 1),
+        (arc2_mid.0, arc2_mid.1, 2),
+        (arc3_mid.0, arc3_mid.1, 3),
+        (10.0, 4.0, 4),
+    ] {
+        let ray = PickRay3d {
+            origin: [x, y, 5.0],
+            direction: [0.0, 0.0, -1.0],
+            length: 10.0,
+        };
+        assert_eq!(
+            board.pick(ray, &materials, pomelo_core::picking::PickFilter::default()),
+            Some(SelectedObject::Segment(ObjectId(expected_id))),
+            "ray at ({x:.3}, {y:.3}) must pick Segment({expected_id})"
+        );
+    }
+}
+
+#[test]
+fn small_radius_arcs_enforce_angular_subdivision_and_encode_smooth_wall_normals() {
+    use pomelo_core::model::Arc;
+    let mut input = source();
+    input.pins.clear();
+    input.vias.clear();
+    input.zones.clear();
+    input.bounds = Bounds {
+        min: Point::new(-1.0, -1.0),
+        max: Point::new(4.0, 4.0),
+    };
+    let w = 0.1_f64;
+    let arc_r = 0.2_f64;
+    // Small-radius 45 deg bend connecting two straight traces: previously only 2 steps!
+    let end_ang = -std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+    let arc_end = Point::new(1.0 + arc_r * end_ang.cos(), arc_r + arc_r * end_ang.sin());
+    let out_dir = Point::new(-end_ang.sin(), end_ang.cos());
+    input.segments = vec![
+        Segment {
+            id: ObjectId(1),
+            track_id: ObjectId(1),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(0.0, 0.0),
+            b: Point::new(1.0, 0.0),
+            width: w,
+            arc: None,
+            bond_wire: None,
+        },
+        Segment {
+            id: ObjectId(2),
+            track_id: ObjectId(1),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: Point::new(1.0, 0.0),
+            b: arc_end,
+            width: w,
+            arc: Some(Arc {
+                center: Point::new(1.0, arc_r),
+                radius: arc_r,
+                start: -std::f64::consts::FRAC_PI_2,
+                sweep: std::f64::consts::FRAC_PI_4,
+            }),
+            bond_wire: None,
+        },
+        Segment {
+            id: ObjectId(3),
+            track_id: ObjectId(1),
+            layer: LayerId(0),
+            net: NetId(1),
+            a: arc_end,
+            b: Point::new(arc_end.x + out_dir.x, arc_end.y + out_dir.y),
+            width: w,
+            arc: None,
+            bond_wire: None,
+        },
+    ];
+
+    let fine = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup::default(), // chord_mm = 0.005 -> <= 7.5 deg step (6 steps for 45 deg)
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let coarse = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup {
+            chord_mm: 0.02,
+            ..PreviewStackup::default()
+        },
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(fine.warning_count, 0);
+    assert_eq!(coarse.warning_count, 0);
+    // Fine mode must have strictly more vertices than coarse mode and >= 6 steps on the 45° arc.
+    assert!(
+        fine.vertex_count() > coarse.vertex_count(),
+        "fine ({}) should be more subdivided than coarse ({})",
+        fine.vertex_count(),
+        coarse.vertex_count()
+    );
+    // Arc segment (source id 2) should have >= 6 steps -> at least 7 stations * 4 verts = 28 verts
+    // and every curved vertex must carry a unit-length horizontal smooth normal (w == 1.0).
+    let arc_source = fine
+        .sources
+        .iter()
+        .find(|s| s.object == SelectedObject::Segment(ObjectId(2)))
+        .expect("arc source");
+    let mut smooth_verts = 0usize;
+    for part in &fine.parts[arc_source.parts.clone()] {
+        let mesh = &fine.meshes[part.mesh];
+        for &idx in &mesh.indices[part.indices.start as usize..part.indices.end as usize] {
+            let n = mesh.vertices[idx as usize].unpack_normal();
+            if n[3] > 0.99 {
+                let len = n[0].hypot(n[1]);
+                assert!(
+                    (len - 1.0).abs() < 1e-4 && n[2].abs() < 1e-6,
+                    "smooth arc normal must be unit horizontal: {n:?}"
+                );
+                smooth_verts += 1;
+            }
+        }
+    }
+    assert!(
+        smooth_verts >= 6 * 12,
+        "expected >= 6 subdivided steps with smooth normals on 45° arc, got {smooth_verts} refs"
+    );
+}
+
+#[test]
+fn patch_hover_materials_matches_full_materials_across_transitions() {
+    let input = source();
+    let board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup {
+            dielectric: true,
+            ..PreviewStackup::default()
+        },
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let display = BoardDisplay::default();
+    let mut related = std::collections::BTreeSet::new();
+    let secondary = std::collections::BTreeSet::new();
+    let seg = SelectedObject::Segment(ObjectId(1));
+    let pin = SelectedObject::Pin(ObjectId(2));
+    let via = SelectedObject::Via(ObjectId(3));
+    related.insert(pin);
+
+    for mode in [
+        pomelo_core::display3d::RenderMode3d::Default,
+        pomelo_core::display3d::RenderMode3d::Wireframe,
+        pomelo_core::display3d::RenderMode3d::Solid,
+    ] {
+        let mut prev_hover = None;
+        let base_opts = MaterialOptions {
+            mode,
+            selected: Some(pin),
+            selected_net: None,
+            related: &related,
+            secondary: &secondary,
+            hovered: None,
+            unselected_opacity: 0.35,
+            selected_solid: true,
+            show_dielectric: true,
+            group_colors: None,
+        };
+        let mut current = board.materials(&input, &display, &base_opts);
+        for next_hover in [Some(seg), Some(via), Some(pin), None] {
+            let next_opts = MaterialOptions {
+                hovered: next_hover,
+                ..base_opts
+            };
+            let patched =
+                board.patch_hover_materials(&input, &display, &next_opts, prev_hover, &current);
+            let full = board.materials(&input, &display, &next_opts);
+            assert_eq!(
+                patched, full,
+                "hover patch mismatch for mode={mode:?} {prev_hover:?} -> {next_hover:?}"
+            );
+            current = patched;
+            prev_hover = next_hover;
+        }
+    }
+}
+
+#[test]
+fn all_3d_solids_and_lods_have_positive_outward_ccw_signed_volume() {
+    let mut input = source();
+    // Add an arc trace and chained trace corner as well.
+    let arc_end = Point::new(4.0, 2.0);
+    input.segments.push(Segment {
+        id: ObjectId(90),
+        track_id: ObjectId(90),
+        layer: LayerId(0),
+        net: NetId(1),
+        a: Point::new(2.0, 0.0),
+        b: arc_end,
+        width: 0.4,
+        arc: Some(pomelo_core::model::Arc {
+            center: Point::new(2.0, 2.0),
+            radius: 2.0,
+            start: -std::f64::consts::FRAC_PI_2,
+            sweep: std::f64::consts::FRAC_PI_2,
+        }),
+        bond_wire: None,
+    });
+    input.segments.push(Segment {
+        id: ObjectId(91),
+        track_id: ObjectId(90),
+        layer: LayerId(0),
+        net: NetId(1),
+        a: arc_end,
+        b: Point::new(4.0, 4.0),
+        width: 0.4,
+        arc: None,
+        bond_wire: None,
+    });
+    let board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup {
+            dielectric: true,
+            ..PreviewStackup::default()
+        },
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(board.warning_count, 0);
+    let signed_volume = |verts: &[pomelo_render::scene::board3d::Vertex3d], tris: &[u16]| -> f64 {
+        let mut vol6 = 0.0_f64;
+        for t in tris.as_chunks::<3>().0 {
+            let a = verts[t[0] as usize].position.map(f64::from);
+            let b = verts[t[1] as usize].position.map(f64::from);
+            let c = verts[t[2] as usize].position.map(f64::from);
+            vol6 += a[0] * (b[1] * c[2] - b[2] * c[1])
+                + a[1] * (b[2] * c[0] - b[0] * c[2])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        }
+        vol6 / 6.0
+    };
+    for (mesh_idx, mesh) in board.meshes.iter().enumerate() {
+        let fine = mesh.fine_index_count();
+        let vol = signed_volume(&mesh.vertices, &mesh.indices[..fine]);
+        assert!(
+            vol > 0.0,
+            "mesh {mesh_idx} fine triangles must be outward-CCW (signed volume > 0), got {vol}"
+        );
+        for (lod_idx, lod) in mesh.round_lods.iter().enumerate() {
+            let lod_vol = signed_volume(
+                &mesh.vertices,
+                &mesh.indices[lod.indices.start as usize..lod.indices.end as usize],
+            );
+            assert!(
+                lod_vol > 0.0,
+                "mesh {mesh_idx} LOD {lod_idx} must be outward-CCW (signed volume > 0), got {lod_vol}"
+            );
+        }
+    }
+}
+
+#[test]
+fn preview_layers_zero_copy_subset_preserves_stackup_heights_and_matches_layer_subset() {
+    let mut input = source();
+    // Add an inner layer L2 between L0 and L1.
+    input.layers.insert(
+        1,
+        Layer {
+            id: LayerId(2),
+            name: "Inner".into(),
+            function: LayerFunction::Conductor,
+            color: "#33aa33".into(),
+            source_flags: None,
+        },
+    );
+    input.segments.push(Segment {
+        id: ObjectId(77),
+        track_id: ObjectId(77),
+        layer: LayerId(2),
+        net: NetId(1),
+        a: Point::new(0.0, 2.0),
+        b: Point::new(4.0, 2.0),
+        width: 0.25,
+        arc: None,
+        bond_wire: None,
+    });
+    for via in &mut input.vias {
+        let mut pads = via.pads.to_vec();
+        pads.push(Pad::circle(LayerId(2), 0.7));
+        via.pads = pads.into();
+    }
+    let outer: std::collections::BTreeSet<LayerId> = [LayerId(0), LayerId(1)].into_iter().collect();
+    let cancel = CancellationToken::default();
+    let stackup = PreviewStackup::default();
+    let zero_copy =
+        PreparedBoard3d::preview_layers(&input, stackup, &outer, SolidLimits::default(), &cancel)
+            .unwrap();
+    let cloned = PreparedBoard3d::preview(
+        &pomelo_render::scene::board3d::layer_subset(&input, &outer),
+        stackup,
+        SolidLimits::default(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(zero_copy.warning_count, 0);
+    assert_eq!(zero_copy.bounds, cloned.bounds);
+    assert_eq!(zero_copy.sources.len(), cloned.sources.len());
+    assert_eq!(zero_copy.index_count(), cloned.index_count());
+    assert_eq!(zero_copy.layers, vec![LayerId(0), LayerId(2), LayerId(1)]);
+    // Inner layer segment must not be present, while outer layers keep full board thickness [-0.8, 0.8].
+    assert!(
+        !zero_copy
+            .sources
+            .iter()
+            .any(|s| s.object == SelectedObject::Segment(ObjectId(77)))
+    );
+    assert!((zero_copy.bounds.max[2] - 0.8).abs() < 1e-9);
+    assert!((zero_copy.bounds.min[2] + 0.8).abs() < 1e-9);
 }

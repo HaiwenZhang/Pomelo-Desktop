@@ -254,6 +254,7 @@ fn hardware_category_colors_cover_analytic_custom_copper_text_and_drills_without
             ),
             copper_opacity: 0.4,
             layer_order: Arc::new(vec![layer]),
+            navigating: false,
             glyphs: Some(Arc::clone(&glyphs)),
             labels: Some(Arc::clone(&automatic)),
             curves: None,

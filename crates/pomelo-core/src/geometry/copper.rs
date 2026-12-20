@@ -293,6 +293,76 @@ impl PendingCopperMesh {
     pub fn point_count(&self) -> usize {
         self.mesh.vertices.len()
     }
+    /// Exact validated triangulation inputs `(vertices, ring_offsets, ring_order)`.
+    pub fn triangulation_input(&self) -> (&[Point], &[u32], &[u32]) {
+        (
+            &self.mesh.vertices,
+            &self.mesh.ring_offsets,
+            &self.mesh.ring_order,
+        )
+    }
+    /// Check that externally supplied triangles satisfy every invariant of this pending mesh
+    /// without consuming `self`.
+    pub fn validate_triangles(
+        &self,
+        indices: &[u32],
+        outer_count: u32,
+        hole_chunks: &[CopperChunk],
+    ) -> Result<(), MeshError> {
+        let outer = outer_count as usize;
+        if outer > indices.len() || !outer.is_multiple_of(3) || !indices.len().is_multiple_of(3) {
+            return Err(MeshError::Invalid {
+                ring: 0,
+                field: "CACHED_TRIANGULATION_RANGE",
+            });
+        }
+        let vertex_count = self.mesh.vertices.len();
+        if indices.iter().any(|&index| index as usize >= vertex_count) {
+            return Err(MeshError::Invalid {
+                ring: 0,
+                field: "CACHED_TRIANGULATION_INDEX",
+            });
+        }
+        let ring_count = self.mesh.ring_order.len();
+        for (idx, chunk) in hole_chunks.iter().enumerate() {
+            let Some(index_end) = chunk.start.checked_add(chunk.count) else {
+                return Err(MeshError::Invalid {
+                    ring: idx,
+                    field: "CACHED_CHUNK_OVERFLOW",
+                });
+            };
+            let Some(ring_end) = chunk.ring_start.checked_add(chunk.ring_count) else {
+                return Err(MeshError::Invalid {
+                    ring: idx,
+                    field: "CACHED_CHUNK_RINGS",
+                });
+            };
+            if (index_end as usize) > indices.len()
+                || !chunk.count.is_multiple_of(3)
+                || (ring_end as usize) > ring_count
+                || !chunk.bounds.is_valid()
+            {
+                return Err(MeshError::Invalid {
+                    ring: idx,
+                    field: "CACHED_CHUNK_RANGE",
+                });
+            }
+        }
+        Ok(())
+    }
+    /// Assemble a completed [`CopperMesh`] from previously validated cached triangles.
+    pub fn finish_with_triangles(
+        mut self,
+        indices: Vec<u32>,
+        outer_count: u32,
+        hole_chunks: Vec<CopperChunk>,
+    ) -> Result<CopperMesh, MeshError> {
+        self.validate_triangles(&indices, outer_count, &hole_chunks)?;
+        self.mesh.indices = indices;
+        self.mesh.outer_count = outer_count;
+        self.mesh.hole_chunks = hole_chunks;
+        Ok(self.mesh)
+    }
     /// Generate exactly the same source-ordered triangles as `CopperMesh::build`.
     pub fn finish(self, cancellation: &CancellationToken) -> Result<CopperMesh, MeshError> {
         check_cancelled(cancellation)?;
