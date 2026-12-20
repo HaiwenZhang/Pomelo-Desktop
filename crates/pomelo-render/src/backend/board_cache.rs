@@ -54,11 +54,11 @@ pub(super) struct BaseKey {
     pub bounds_bits: [u32; 4],
     pub rect: Rect,
     pub scale_factor_bits: u32,
-    pub display: BoardDisplay,
-    pub layer_order: Vec<LayerId>,
+    pub display: Arc<BoardDisplay>,
+    pub layer_order: Arc<Vec<LayerId>>,
     pub copper_opacity_bits: u32,
     pub drill_color_bits: [u32; 4],
-    pub colors: BTreeMap<LayerId, [u32; 4]>,
+    pub colors: Arc<BTreeMap<LayerId, [f32; 4]>>,
     pub fallback_color_bits: [u32; 4],
     pub object_colors: Option<Arc<ObjectColors>>,
     pub source_ptrs: [usize; 12],
@@ -76,11 +76,20 @@ impl PartialEq for BaseKey {
             && self.fallback_color_bits == other.fallback_color_bits
             && self.source_ptrs == other.source_ptrs
             && self.upload_sig == other.upload_sig
-            && self.layer_order == other.layer_order
-            && self.colors == other.colors
-            && self.display == other.display
+            && (Arc::ptr_eq(&self.layer_order, &other.layer_order)
+                || *self.layer_order == *other.layer_order)
+            && colors_eq(&self.colors, &other.colors)
+            && (Arc::ptr_eq(&self.display, &other.display) || *self.display == *other.display)
             && object_colors_eq(&self.object_colors, &other.object_colors)
     }
+}
+
+fn colors_eq(a: &Arc<BTreeMap<LayerId, [f32; 4]>>, b: &Arc<BTreeMap<LayerId, [f32; 4]>>) -> bool {
+    Arc::ptr_eq(a, b)
+        || (a.len() == b.len()
+            && a.iter().zip(b.iter()).all(|((ka, va), (kb, vb))| {
+                ka == kb && va.map(f32::to_bits) == vb.map(f32::to_bits)
+            }))
 }
 
 fn object_colors_eq(a: &Option<Arc<ObjectColors>>, b: &Option<Arc<ObjectColors>>) -> bool {
@@ -120,16 +129,11 @@ impl BaseKey {
             ],
             rect,
             scale_factor_bits: frame.traces.scale_factor.to_bits(),
-            display: (*frame.display).clone(),
-            layer_order: (*frame.layer_order).clone(),
+            display: Arc::clone(&frame.display),
+            layer_order: Arc::clone(&frame.layer_order),
             copper_opacity_bits: frame.copper_opacity.to_bits(),
             drill_color_bits: frame.drill_color.map(f32::to_bits),
-            colors: frame
-                .traces
-                .colors
-                .iter()
-                .map(|(&layer, color)| (layer, color.map(f32::to_bits)))
-                .collect(),
+            colors: Arc::clone(&frame.traces.colors),
             fallback_color_bits: frame.traces.fallback_color.map(f32::to_bits),
             object_colors: frame.traces.object_colors.clone(),
             source_ptrs: [

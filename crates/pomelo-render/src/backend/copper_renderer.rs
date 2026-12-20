@@ -425,6 +425,24 @@ pub struct BoardFrame {
     /// True during active camera motion; allows pan-strip shifting and overview zoom warp.
     pub navigating: bool,
 }
+struct CachedCommands {
+    display: Arc<pomelo_core::display::BoardDisplay>,
+    layer_order: Arc<Vec<pomelo_core::model::LayerId>>,
+    source_ptrs: [usize; 8],
+    commands: Arc<
+        Vec<(
+            pomelo_core::model::LayerId,
+            pomelo_core::display::DisplayCategory,
+        )>,
+    >,
+}
+
+struct CachedLabelOwners {
+    source: std::sync::Weak<crate::text::msdf::PreparedGlyphs>,
+    placements: Arc<BTreeSet<pomelo_core::model::ObjectId>>,
+    zones: Arc<BTreeSet<pomelo_core::model::ObjectId>>,
+}
+
 pub struct BoardRenderer {
     placement_outlines: TraceRenderer,
     placements: CopperRenderer,
@@ -444,6 +462,12 @@ pub struct BoardRenderer {
     cache: Option<super::board_cache::BoardCache>,
     cached_zones: u64,
     cached_custom_zones: u64,
+    copper_layers_cache: Option<(
+        std::sync::Weak<PreparedCopper>,
+        Vec<pomelo_core::model::LayerId>,
+    )>,
+    label_owners_cache: Option<CachedLabelOwners>,
+    commands_cache: Option<CachedCommands>,
 }
 impl BoardRenderer {
     // Only sampled by the opt-in profiler. Labels, custom pads and outlines have
@@ -502,6 +526,9 @@ impl BoardRenderer {
             cache_telemetry,
             cached_zones: 0,
             cached_custom_zones: 0,
+            copper_layers_cache: None,
+            label_owners_cache: None,
+            commands_cache: None,
         }
     }
     pub fn cache_statistics(&self) -> super::board_cache::BoardCacheStatistics {
@@ -602,11 +629,29 @@ impl NativeGpuRenderer for BoardRenderer {
         let mut category_us = [[0u64; 11]; 3];
         let mut category_primary_draw_calls = [[[0u64; 4]; 11]; 3];
         self.copper.static_shapes_fill_solid = frame.display.static_shapes_fill_solid;
-        let visible_copper_layers: BTreeSet<pomelo_core::model::LayerId> = frame
-            .copper
-            .batches
+        let copper_layers = match &self.copper_layers_cache {
+            Some((weak, layers))
+                if weak
+                    .upgrade()
+                    .is_some_and(|cached| Arc::ptr_eq(&cached, &frame.copper)) =>
+            {
+                layers.as_slice()
+            }
+            _ => {
+                let mut unique = BTreeSet::new();
+                for batch in &frame.copper.batches {
+                    unique.insert(batch.layer);
+                }
+                let layers: Vec<_> = unique.into_iter().collect();
+                self.copper_layers_cache = Some((Arc::downgrade(&frame.copper), layers));
+                self.copper_layers_cache
+                    .as_ref()
+                    .map_or(&[][..], |(_, layers)| layers.as_slice())
+            }
+        };
+        let visible_copper_layers: BTreeSet<pomelo_core::model::LayerId> = copper_layers
             .iter()
-            .map(|batch| batch.layer)
+            .copied()
             .filter(|&layer| frame.display.category_visible(layer, Category::Zone))
             .collect();
         // Defer copper uploads until this exact trace source is uploaded. Combined application
@@ -694,20 +739,40 @@ impl NativeGpuRenderer for BoardRenderer {
             labels.object_filter = frame.display.object_filter;
             labels
         });
-        let placement_label_owners: BTreeSet<_> = label_frame
-            .iter()
-            .flat_map(|label| &label.tracks.instances)
-            .filter(|glyph| glyph.ids[1] == pomelo_core::display::DisplayCategory::Placement as u32)
-            .map(|glyph| pomelo_core::model::ObjectId(glyph.ids[0]))
-            .collect();
-        // Most zones have no embedded labels. Resolve owners once per frame,
-        // rather than entering stencil and scanning all glyphs for every zone.
-        let zone_label_owners: BTreeSet<_> = label_frame
-            .iter()
-            .flat_map(|label| &label.tracks.instances)
-            .filter(|glyph| glyph.ids[1] == Category::Zone as u32)
-            .map(|glyph| pomelo_core::model::ObjectId(glyph.ids[0]))
-            .collect();
+        // Most zones have no embedded labels. Cache owners per label snapshot
+        // rather than rescanning all glyphs on every hover/pan frame.
+        let (placement_label_owners, zone_label_owners) = if let Some(label_src) = &frame.labels {
+            let hit = self.label_owners_cache.as_ref().is_some_and(|cached| {
+                cached
+                    .source
+                    .upgrade()
+                    .is_some_and(|arc| Arc::ptr_eq(&arc, label_src))
+            });
+            if !hit {
+                let mut placements = BTreeSet::new();
+                let mut zones = BTreeSet::new();
+                for glyph in &label_src.instances {
+                    if glyph.ids[1] == pomelo_core::display::DisplayCategory::Placement as u32 {
+                        placements.insert(pomelo_core::model::ObjectId(glyph.ids[0]));
+                    } else if glyph.ids[1] == Category::Zone as u32 {
+                        zones.insert(pomelo_core::model::ObjectId(glyph.ids[0]));
+                    }
+                }
+                self.label_owners_cache = Some(CachedLabelOwners {
+                    source: Arc::downgrade(label_src),
+                    placements: Arc::new(placements),
+                    zones: Arc::new(zones),
+                });
+            }
+            let cached = self
+                .label_owners_cache
+                .as_ref()
+                .expect("label owners cache populated");
+            (Arc::clone(&cached.placements), Arc::clone(&cached.zones))
+        } else {
+            self.label_owners_cache = None;
+            (Arc::new(BTreeSet::new()), Arc::new(BTreeSet::new()))
+        };
         let mut upload_budget = super::copper_pipeline::UPLOAD_BYTES_PER_FRAME;
         self.traces
             .prepare_with_budget(context, &frame.traces, &mut upload_budget)?;
@@ -747,7 +812,6 @@ impl NativeGpuRenderer for BoardRenderer {
         if custom_outline_frame.is_none() {
             self.custom_outlines.clear_if_cached();
         }
-        let mut seen = std::collections::BTreeSet::new();
         if allow_drill_upload && let Some(drills) = &frame.drills {
             self.drills
                 .prepare_with_budget(context, drills, &mut upload_budget)?;
@@ -811,7 +875,6 @@ impl NativeGpuRenderer for BoardRenderer {
             allow_curve_upload,
             &mut upload_budget,
         )?;
-        let mut layers = Vec::new();
         let placement_ready = if frame.display.quickview.is_some()
             && let Some(source) = &frame.placements
         {
@@ -834,59 +897,111 @@ impl NativeGpuRenderer for BoardRenderer {
                 &mut upload_budget,
             )?;
         }
-        for layer in frame
-            .layer_order
-            .iter()
-            .copied()
-            .chain(
-                frame
-                    .traces
-                    .tracks
-                    .batches
-                    .iter()
-                    .filter(|batch| !batch.outline)
-                    .map(|batch| batch.layer),
-            )
-            .chain(frame.copper.batches.iter().map(|batch| batch.layer))
-            .chain(
-                frame
-                    .glyphs
-                    .iter()
-                    .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
-            )
-            .chain(
-                frame
-                    .texts
-                    .iter()
-                    .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
-            )
-            .chain(
-                frame
-                    .drawings
-                    .iter()
-                    .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
-            )
-            .chain(
-                frame
-                    .pads
-                    .iter()
-                    .flat_map(|pads| pads.batches.iter().map(|batch| batch.layer)),
-            )
-            .chain(
-                custom_source
-                    .into_iter()
-                    .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
-            )
-            .chain(
-                custom_outline_frame
-                    .iter()
-                    .flat_map(|frame| frame.tracks.batches.iter().map(|batch| batch.layer)),
-            )
-        {
-            if seen.insert(layer) {
-                layers.push(layer);
+        let source_ptrs = [
+            Arc::as_ptr(&frame.traces.tracks) as usize,
+            Arc::as_ptr(&frame.copper) as usize,
+            frame.glyphs.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize),
+            frame.texts.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize),
+            frame
+                .drawings
+                .as_ref()
+                .map_or(0, |a| Arc::as_ptr(a) as usize),
+            frame.pads.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize),
+            custom_source.map_or(0, |a| Arc::as_ptr(a) as usize),
+            custom_outline_frame
+                .as_ref()
+                .map_or(0, |f| Arc::as_ptr(&f.tracks) as usize),
+        ];
+        let commands = if let Some(cached) = self.commands_cache.as_ref().filter(|c| {
+            c.source_ptrs == source_ptrs
+                && Arc::ptr_eq(&c.layer_order, &frame.layer_order)
+                && Arc::ptr_eq(&c.display, &frame.display)
+        }) {
+            Arc::clone(&cached.commands)
+        } else {
+            let mut layers = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for layer in frame
+                .layer_order
+                .iter()
+                .copied()
+                .chain(
+                    frame
+                        .traces
+                        .tracks
+                        .batches
+                        .iter()
+                        .filter(|batch| !batch.outline)
+                        .map(|batch| batch.layer),
+                )
+                .chain(frame.copper.batches.iter().map(|batch| batch.layer))
+                .chain(
+                    frame
+                        .glyphs
+                        .iter()
+                        .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
+                )
+                .chain(
+                    frame
+                        .texts
+                        .iter()
+                        .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
+                )
+                .chain(
+                    frame
+                        .drawings
+                        .iter()
+                        .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
+                )
+                .chain(
+                    frame
+                        .pads
+                        .iter()
+                        .flat_map(|pads| pads.batches.iter().map(|batch| batch.layer)),
+                )
+                .chain(
+                    custom_source
+                        .into_iter()
+                        .flat_map(|source| source.batches.iter().map(|batch| batch.layer)),
+                )
+                .chain(
+                    custom_outline_frame
+                        .iter()
+                        .flat_map(|frame| frame.tracks.batches.iter().map(|batch| batch.layer)),
+                )
+            {
+                if seen.insert(layer) {
+                    layers.push(layer);
+                }
             }
-        }
+            let mut commands: Vec<_> = layers
+                .iter()
+                .copied()
+                .flat_map(|layer| {
+                    [
+                        Category::Drawing,
+                        Category::Zone,
+                        Category::ZoneOutline,
+                        Category::Trace,
+                        Category::Text,
+                        Category::Placement,
+                        Category::Pin,
+                        Category::Via,
+                    ]
+                    .map(|category| (layer, category))
+                })
+                .collect();
+            commands.push((pomelo_core::model::LayerId::UNASSIGNED, Category::Drill));
+            commands.sort_by_key(|&(layer, category)| frame.display.display_rank(layer, category));
+            let commands = Arc::new(commands);
+            self.commands_cache = Some(CachedCommands {
+                display: Arc::clone(&frame.display),
+                layer_order: Arc::clone(&frame.layer_order),
+                source_ptrs,
+                commands: Arc::clone(&commands),
+            });
+            commands
+        };
         let upload_sig = [
             self.traces.statistics().uploaded_instances,
             self.copper.telemetry.uploaded_bytes.load(Ordering::Acquire),
@@ -930,25 +1045,6 @@ impl NativeGpuRenderer for BoardRenderer {
         .then(|| Arc::clone(&frame.display));
         base.opacity = frame.display.global_opacity;
         base.object_filter = frame.display.object_filter;
-        let mut commands: Vec<_> = layers
-            .iter()
-            .copied()
-            .flat_map(|layer| {
-                [
-                    Category::Drawing,
-                    Category::Zone,
-                    Category::ZoneOutline,
-                    Category::Trace,
-                    Category::Text,
-                    Category::Placement,
-                    Category::Pin,
-                    Category::Via,
-                ]
-                .map(|category| (layer, category))
-            })
-            .collect();
-        commands.push((pomelo_core::model::LayerId::UNASSIGNED, Category::Drill));
-        commands.sort_by_key(|&(layer, category)| frame.display.display_rank(layer, category));
         let mut zones = self.cached_zones;
         let mut custom_zones = self.cached_custom_zones;
         let mut run_pass = |this: &mut Self,
@@ -998,7 +1094,7 @@ impl NativeGpuRenderer for BoardRenderer {
             } else {
                 pass
             };
-            for &(layer, category) in &commands {
+            for &(layer, category) in commands.iter() {
                 if category != Category::Drill && !frame.display.category_visible(layer, category) {
                     continue;
                 }
@@ -1531,5 +1627,8 @@ impl NativeGpuRenderer for BoardRenderer {
         }
         self.cached_zones = 0;
         self.cached_custom_zones = 0;
+        self.copper_layers_cache = None;
+        self.label_owners_cache = None;
+        self.commands_cache = None;
     }
 }
