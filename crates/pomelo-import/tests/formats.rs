@@ -212,3 +212,36 @@ fn cancellation_and_input_budgets_apply_before_parsing() {
         Err(ImportError::Cancelled)
     ));
 }
+
+#[test]
+fn format_importer_persists_and_reuses_triangulation_cache() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache_dir = directory.path().join("tri-cache");
+    let path = directory.path().join("board.kicad_pcb");
+    std::fs::write(&path, KICAD).unwrap();
+    let cancel = CancellationToken::default();
+    let options = ImportOptions {
+        triangulation_cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    let context = ImportContext {
+        cancellation: &cancel,
+        progress: &|_| {},
+    };
+    let first = FormatImporter.import(&path, &options, &context).unwrap();
+    assert!(!first.scene.zones.is_empty());
+    let cached_files: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("ptri"))
+        .collect();
+    assert_eq!(cached_files.len(), 1, "first import should write one .ptri");
+
+    let second = FormatImporter.import(&path, &options, &context).unwrap();
+    assert_eq!(first.scene.zones.len(), second.scene.zones.len());
+    for (a, b) in first.scene.zones.iter().zip(&second.scene.zones) {
+        assert_eq!(a.mesh.indices, b.mesh.indices);
+        assert_eq!(a.mesh.outer_count, b.mesh.outer_count);
+        assert_eq!(a.mesh.vertices, b.mesh.vertices);
+    }
+}

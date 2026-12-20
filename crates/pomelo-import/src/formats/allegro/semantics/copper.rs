@@ -114,6 +114,7 @@ impl<'a> CopperDecoder<'a> {
         workers: usize,
         context: &ImportContext<'_>,
         force: bool,
+        cache: Option<&crate::cache::TriangulationCache>,
     ) -> Result<(), ImportError> {
         let available = self.budget.available().min(scene_available);
         let Some(jobs) = &mut self.pending else {
@@ -122,7 +123,7 @@ impl<'a> CopperDecoder<'a> {
         if !force && jobs.len() < 512 && self.pending_points < 4_000_000 {
             return Ok(());
         }
-        zone_mesh::complete(jobs, zones, available, workers, context.cancellation)?;
+        zone_mesh::complete_cached(jobs, zones, available, workers, context.cancellation, cache)?;
         jobs.clear();
         self.pending_points = 0;
         Ok(())

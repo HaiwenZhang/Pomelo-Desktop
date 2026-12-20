@@ -1,9 +1,13 @@
 //! Local PCB import contracts and native board-format readers.
 
+pub mod cache;
 pub mod formats;
 pub mod source;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use pomelo_core::{
     i18n::MessageKey,
@@ -437,6 +441,8 @@ impl TextEncoding {
 pub struct ImportOptions {
     pub text_encoding: TextEncoding,
     pub max_file_bytes: u64,
+    /// Optional content-hashed binary cache directory for copper polygon triangulations.
+    pub triangulation_cache_dir: Option<PathBuf>,
 }
 
 impl Default for ImportOptions {
@@ -444,6 +450,7 @@ impl Default for ImportOptions {
         Self {
             text_encoding: TextEncoding::Auto,
             max_file_bytes: 1024 * 1024 * 1024,
+            triangulation_cache_dir: None,
         }
     }
 }

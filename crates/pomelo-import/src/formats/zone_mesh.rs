@@ -1,5 +1,8 @@
 //! Bounded, deterministic completion of exclusively owned zone meshes.
-use crate::ImportError;
+use crate::{
+    ImportError,
+    cache::{CachedZoneTriangles, TriangulationCache},
+};
 use pomelo_core::{
     copper::{CopperMesh, MeshError, PendingCopperMesh},
     model::Zone,
@@ -32,6 +35,32 @@ impl MeshJob {
     }
     pub fn points(&self) -> usize {
         self.mesh.as_ref().map_or(0, PendingCopperMesh::point_count)
+    }
+    fn complete_from_cache(
+        &mut self,
+        zone: &mut Zone,
+        entry: CachedZoneTriangles,
+    ) -> Result<(), ImportError> {
+        if zone.id.0 != self.key {
+            return Err(ImportError::InvalidGeometry {
+                key: self.key,
+                offset: self.offset,
+                field: "MESH_JOB_OWNER",
+            });
+        }
+        let mesh = self.mesh.take().ok_or(ImportError::InvalidGeometry {
+            key: self.key,
+            offset: self.offset,
+            field: "MESH_JOB_CONSUMED",
+        })?;
+        zone.mesh = mesh
+            .finish_with_triangles(entry.indices, entry.outer_count, entry.hole_chunks)
+            .map_err(|source| ImportError::CopperMesh {
+                key: self.key,
+                offset: self.offset,
+                source,
+            })?;
+        Ok(())
     }
     fn complete(&mut self, zone: &mut Zone, cancel: &CancellationToken) -> Result<(), ImportError> {
         if zone.id.0 != self.key {
@@ -117,12 +146,24 @@ fn partition(jobs: &[MeshJob], workers: usize) -> Vec<usize> {
     }
     sizes
 }
+#[cfg(test)]
 pub(crate) fn complete(
     jobs: &mut [MeshJob],
     zones: &mut [Zone],
     extra_bytes: usize,
     requested: usize,
     cancel: &CancellationToken,
+) -> Result<(), ImportError> {
+    complete_cached(jobs, zones, extra_bytes, requested, cancel, None)
+}
+
+pub(crate) fn complete_cached(
+    jobs: &mut [MeshJob],
+    zones: &mut [Zone],
+    extra_bytes: usize,
+    requested: usize,
+    cancel: &CancellationToken,
+    cache: Option<&TriangulationCache>,
 ) -> Result<(), ImportError> {
     cancel.check().map_err(|_| ImportError::Cancelled)?;
     if jobs.is_empty() {
@@ -137,6 +178,29 @@ pub(crate) fn complete(
             field: "MESH_JOB_RANGE",
         })?;
     let zones = &mut zones[start..];
+    let cache_key = cache.and_then(|cache| {
+        let pending: Option<Vec<&PendingCopperMesh>> =
+            jobs.iter().map(|job| job.mesh.as_ref()).collect();
+        pending.map(|meshes| cache.compute_key(&meshes))
+    });
+    if let (Some(cache), Some(key)) = (cache, cache_key)
+        && let Some(entries) = cache.load(key, jobs.len())
+    {
+        let valid = jobs.iter().zip(&entries).all(|(job, entry)| {
+            job.mesh.as_ref().is_some_and(|pending| {
+                pending
+                    .validate_triangles(&entry.indices, entry.outer_count, &entry.hole_chunks)
+                    .is_ok()
+            })
+        });
+        if valid {
+            for ((job, zone), entry) in jobs.iter_mut().zip(zones.iter_mut()).zip(entries) {
+                cancel.check().map_err(|_| ImportError::Cancelled)?;
+                job.complete_from_cache(zone, entry)?;
+            }
+            return Ok(());
+        }
+    }
     let largest = jobs.iter().map(MeshJob::scratch).max().unwrap_or(0);
     if largest > extra_bytes {
         return Err(ImportError::CopperMesh {
@@ -174,15 +238,19 @@ pub(crate) fn complete(
     let Some(pool) = pool else {
         let _permit = PreparationPermit::with_scratch(cancel, largest, allowance)
             .map_err(|_| ImportError::Cancelled)?;
-        for (job, zone) in jobs.iter_mut().zip(zones) {
+        for (job, zone) in jobs.iter_mut().zip(zones.iter_mut()) {
             job.complete(zone, cancel)?;
+        }
+        if let (Some(cache), Some(key)) = (cache, cache_key) {
+            let meshes: Vec<&CopperMesh> = zones.iter().map(|zone| &zone.mesh).collect();
+            let _ = cache.store(key, &meshes);
         }
         return Ok(());
     };
     let sizes = partition(jobs, workers);
     let mut chunks = Vec::new();
     let mut job_rest = jobs;
-    let mut zone_rest = zones;
+    let mut zone_rest: &mut [Zone] = zones;
     for size in sizes {
         let (a, b) = job_rest.split_at_mut(size);
         job_rest = b;
@@ -207,6 +275,10 @@ pub(crate) fn complete(
     cancel.check().map_err(|_| ImportError::Cancelled)?;
     for result in results {
         result?;
+    }
+    if let (Some(cache), Some(key)) = (cache, cache_key) {
+        let meshes: Vec<&CopperMesh> = zones.iter().map(|zone| &zone.mesh).collect();
+        let _ = cache.store(key, &meshes);
     }
     Ok(())
 }
@@ -327,5 +399,60 @@ mod tests {
         assert!(complete(&mut jobs, &mut zones, 0, 4, &CancellationToken::default()).is_err());
         assert!(jobs.iter().all(|j| j.mesh.is_some()));
         assert!(zones.iter().all(|z| z.mesh.indices.is_empty()));
+    }
+    #[test]
+    fn disk_cache_hits_on_reopen_and_recovers_from_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = TriangulationCache::new(dir.path().to_path_buf());
+        let cancel = CancellationToken::default();
+
+        // First run populates the cache.
+        let (mut jobs1, mut zones1, expected) = fixture(4);
+        let pending: Vec<&PendingCopperMesh> =
+            jobs1.iter().map(|j| j.mesh.as_ref().unwrap()).collect();
+        let key = cache.compute_key(&pending);
+        complete_cached(
+            &mut jobs1,
+            &mut zones1,
+            256 * 1024 * 1024,
+            2,
+            &cancel,
+            Some(&cache),
+        )
+        .unwrap();
+        for (zone, expected) in zones1.iter().zip(&expected) {
+            same(&zone.mesh, expected);
+        }
+        let entry_path = cache.entry_path(key);
+        assert!(entry_path.is_file(), "cache entry should be written");
+
+        // Second run hits cache even when extra_bytes = 0 (proving earcut is skipped!).
+        let (mut jobs2, mut zones2, _) = fixture(4);
+        complete_cached(&mut jobs2, &mut zones2, 0, 1, &cancel, Some(&cache)).unwrap();
+        for (zone, expected) in zones2.iter().zip(&expected) {
+            same(&zone.mesh, expected);
+        }
+
+        // Corrupting the cache file falls back cleanly to earcut and rewrites a valid entry.
+        let mut raw = std::fs::read(&entry_path).unwrap();
+        raw[0] ^= 0xff;
+        std::fs::write(&entry_path, &raw).unwrap();
+        let (mut jobs3, mut zones3, _) = fixture(4);
+        complete_cached(
+            &mut jobs3,
+            &mut zones3,
+            256 * 1024 * 1024,
+            2,
+            &cancel,
+            Some(&cache),
+        )
+        .unwrap();
+        for (zone, expected) in zones3.iter().zip(&expected) {
+            same(&zone.mesh, expected);
+        }
+        assert!(
+            cache.load(key, 4).is_some(),
+            "corrupted entry should be repaired"
+        );
     }
 }

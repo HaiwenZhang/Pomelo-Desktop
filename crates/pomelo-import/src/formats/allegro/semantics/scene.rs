@@ -92,6 +92,7 @@ pub struct SceneBuilder<'a> {
     database: &'a BrdDatabase,
     limits: SceneLimits,
     mesh_workers: usize,
+    triangulation_cache: Option<crate::cache::TriangulationCache>,
 }
 impl<'a> SceneBuilder<'a> {
     pub fn new(database: &'a BrdDatabase, limits: SceneLimits) -> Self {
@@ -99,7 +100,17 @@ impl<'a> SceneBuilder<'a> {
             database,
             limits,
             mesh_workers: 0,
+            triangulation_cache: None,
         }
+    }
+
+    /// Optional content-hashed binary disk cache for copper triangulations.
+    pub fn with_triangulation_cache(
+        mut self,
+        cache: Option<crate::cache::TriangulationCache>,
+    ) -> Self {
+        self.triangulation_cache = cache;
+        self
     }
 
     /// Bound zone preparation workers; zero selects the machine resource policy.
@@ -124,6 +135,7 @@ impl<'a> SceneBuilder<'a> {
             database: self.database,
             limits: self.limits.clone(),
             mesh_workers: 1,
+            triangulation_cache: self.triangulation_cache.clone(),
         };
         let parallel = self.mesh_workers != 1 && pomelo_core::task::preparation::worker_limit() > 1;
         match self.build_inner(context, observer, parallel) {
@@ -318,6 +330,7 @@ impl<'a> SceneBuilder<'a> {
                     self.mesh_workers,
                     context,
                     false,
+                    self.triangulation_cache.as_ref(),
                 )?;
             }
             scene.segments.extend(object.segments);
@@ -344,6 +357,7 @@ impl<'a> SceneBuilder<'a> {
                         self.mesh_workers,
                         context,
                         false,
+                        self.triangulation_cache.as_ref(),
                     )?;
                 }
             }
@@ -372,6 +386,7 @@ impl<'a> SceneBuilder<'a> {
             self.mesh_workers,
             context,
             true,
+            self.triangulation_cache.as_ref(),
         )?;
         budget.diagnostics(copper.take_diagnostics(), &mut scene.diagnostics)?;
         drop(copper);

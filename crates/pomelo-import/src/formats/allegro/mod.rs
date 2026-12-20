@@ -49,7 +49,13 @@ impl BoardImporter for AllegroImporter {
         limits.max_output_bytes = limits
             .max_output_bytes
             .saturating_sub(path.as_os_str().len().saturating_mul(2).saturating_add(128));
-        let mut scene = semantics::scene::SceneBuilder::new(&database, limits).build(context)?;
+        let cache = options
+            .triangulation_cache_dir
+            .clone()
+            .map(crate::cache::TriangulationCache::new);
+        let mut scene = semantics::scene::SceneBuilder::new(&database, limits)
+            .with_triangulation_cache(cache)
+            .build(context)?;
         let source_path: Arc<Path> = Arc::from(path);
         for diagnostic in &mut scene.diagnostics {
             context.check_cancelled()?;

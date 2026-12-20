@@ -21,6 +21,17 @@ pub(crate) fn configuration_directory() -> Option<PathBuf> {
     )
 }
 
+/// Content-hashed triangulation disk cache root. Setting `POMELO_CACHE_DIR=""` disables it.
+pub(crate) fn triangulation_cache_directory() -> Option<PathBuf> {
+    match std::env::var_os("POMELO_CACHE_DIR") {
+        Some(value) if value.is_empty() => None,
+        Some(value) => Some(PathBuf::from(value)).filter(|root| root.is_absolute()),
+        None => dirs::cache_dir()
+            .map(|root| root.join("Pomelo").join("triangulation"))
+            .filter(|root| root.is_absolute()),
+    }
+}
+
 fn configuration_root(
     override_directory: Option<PathBuf>,
     platform_directory: Option<PathBuf>,

@@ -65,11 +65,15 @@ pub struct Workbench {
 
 impl Workbench {
     pub fn new(
-        import_options: ImportOptions,
+        mut import_options: ImportOptions,
         source_font: Option<crate::services::source_font::SourceFontConfig>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if import_options.triangulation_cache_dir.is_none() {
+            import_options.triangulation_cache_dir =
+                crate::services::preferences::triangulation_cache_directory();
+        }
         let (panels, panel_error) =
             match crate::services::preferences::PanelStore::platform_default() {
                 Some(store) => match store.load() {

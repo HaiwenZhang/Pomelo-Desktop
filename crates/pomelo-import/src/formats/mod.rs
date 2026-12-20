@@ -168,6 +168,10 @@ impl BoardImporter for FormatImporter {
             completed: 0,
             total: Some(output.zones.len() as u64),
         });
+        let cache = options
+            .triangulation_cache_dir
+            .clone()
+            .map(crate::cache::TriangulationCache::new);
         let total = output.zones.len() as u64;
         let mut mesh_bytes = 0usize;
         let mut mesh_jobs = Vec::new();
@@ -220,12 +224,13 @@ impl BoardImporter for FormatImporter {
                     .sum::<usize>()
                     >= 4_000_000
             {
-                zone_mesh::complete(
+                zone_mesh::complete_cached(
                     &mut mesh_jobs,
                     &mut output.scene.zones,
                     MeshLimits::default().max_allocation_bytes,
                     0,
                     context.cancellation,
+                    cache.as_ref(),
                 )?;
                 mesh_jobs.clear();
             }
@@ -237,12 +242,13 @@ impl BoardImporter for FormatImporter {
                 });
             }
         }
-        zone_mesh::complete(
+        zone_mesh::complete_cached(
             &mut mesh_jobs,
             &mut output.scene.zones,
             MeshLimits::default().max_allocation_bytes,
             0,
             context.cancellation,
+            cache.as_ref(),
         )?;
         (context.progress)(ImportProgress {
             stage: ImportStage::BuildingGeometry,
