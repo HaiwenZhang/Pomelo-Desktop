@@ -151,7 +151,7 @@ cargo test --workspace --locked
 | macOS arm64 / x64 | `.dmg` | `scripts/build-macos.sh` |
 | Ubuntu 24.04+ amd64 / arm64 | `.deb`、`.tar.gz` | `scripts/build-ubuntu.sh` |
 
-macOS のパッケージ作成には ImageMagick、Windows には Inno Setup 6、Ubuntu には `dpkg-dev` と `desktop-file-utils` が必要です。出力先は `dist` です。スクリプトは `--offline`・`--toolchain NAME`・`--output-dir PATH`・`--binary PATH` を受け付けます。macOS は既定で ad-hoc 署名（`MACOS_SIGNING_IDENTITY` でキーチェーンの署名 ID を指定）、最小バージョンは macOS 14.0 です。Ubuntu 版は ABI の基準を保つため 24.04 でビルドします。
+Windows のパッケージ作成には Inno Setup 6、Ubuntu には `dpkg-dev` と `desktop-file-utils` が必要です。出力先は `dist` です。スクリプトは `--offline`・`--toolchain NAME`・`--output-dir PATH`・`--binary PATH` を受け付けます。macOS は既定で ad-hoc 署名（`MACOS_SIGNING_IDENTITY` でキーチェーンの署名 ID を指定）、最小バージョンは macOS 14.0 です。Ubuntu 版は ABI の基準を保つため 24.04 でビルドします。
 
 ワークスペースのバージョンと一致する `vX.Y.Z` タグをプッシュすると[リリースワークフロー](.github/workflows/release.yml)が全プラットフォームをビルドし、パッケージと `SHA256SUMS` を公開します。
 

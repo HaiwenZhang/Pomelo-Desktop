@@ -151,7 +151,7 @@ cargo test --workspace --locked
 | macOS arm64 / x64 | `.dmg` | `scripts/build-macos.sh` |
 | Ubuntu 24.04+ amd64 / arm64 | `.deb`, `.tar.gz` | `scripts/build-ubuntu.sh` |
 
-macOS 패키징에는 ImageMagick, Windows에는 Inno Setup 6, Ubuntu에는 `dpkg-dev`와 `desktop-file-utils`가 필요합니다. 결과물은 `dist`에 생성됩니다. 스크립트는 `--offline`, `--toolchain NAME`, `--output-dir PATH`, `--binary PATH`를 받습니다. macOS는 기본적으로 ad-hoc 서명(`MACOS_SIGNING_IDENTITY`로 키체인 서명 ID 선택)이며 최소 버전은 macOS 14.0입니다. Ubuntu 릴리스는 ABI 기준을 유지하기 위해 24.04에서 빌드합니다.
+Windows 패키징에는 Inno Setup 6, Ubuntu에는 `dpkg-dev`와 `desktop-file-utils`가 필요합니다. 결과물은 `dist`에 생성됩니다. 스크립트는 `--offline`, `--toolchain NAME`, `--output-dir PATH`, `--binary PATH`를 받습니다. macOS는 기본적으로 ad-hoc 서명(`MACOS_SIGNING_IDENTITY`로 키체인 서명 ID 선택)이며 최소 버전은 macOS 14.0입니다. Ubuntu 릴리스는 ABI 기준을 유지하기 위해 24.04에서 빌드합니다.
 
 워크스페이스 버전과 같은 `vX.Y.Z` 태그를 푸시하면 [릴리스 워크플로](.github/workflows/release.yml)가 모든 플랫폼을 빌드하고 패키지와 `SHA256SUMS`를 게시합니다.
 

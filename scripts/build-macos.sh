@@ -4,7 +4,7 @@ source "$(cd "$(dirname "$0")" && pwd)/packaging-common.sh"
 
 usage() {
     echo 'Usage: scripts/build-macos.sh [--target TARGET] [--toolchain NAME] [--offline] [--output-dir PATH] [--binary PATH]'
-    echo 'Builds a signed Pomelo.app and drag-to-install DMG. Requires ImageMagick.'
+    echo 'Builds a signed Pomelo.app and drag-to-install DMG.'
     echo 'MACOS_SIGNING_IDENTITY defaults to ad-hoc signing; notarization is not performed.'
 }
 packaging_init
@@ -22,7 +22,7 @@ case "$TARGET" in
     x86_64-apple-darwin) ARCH=x64 ;;
     *) die 'Target must be aarch64-apple-darwin or x86_64-apple-darwin.' ;;
 esac
-for tool in magick iconutil codesign hdiutil ditto lipo otool plutil; do require_command "$tool"; done
+for tool in codesign hdiutil ditto lipo otool plutil; do require_command "$tool"; done
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-14.0}
 [[ "$MACOSX_DEPLOYMENT_TARGET" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die 'Invalid MACOSX_DEPLOYMENT_TARGET.'
 packaging_build
@@ -41,16 +41,12 @@ done
 STAGING=$(mktemp -d "${TMPDIR:-/tmp}/pomelo-macos.XXXXXX")
 trap 'rm -rf "$STAGING"' EXIT
 APP="$STAGING/image/Pomelo.app"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$STAGING/Pomelo.iconset"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BINARY" "$APP/Contents/MacOS/pomelo"
 chmod 755 "$APP/Contents/MacOS/pomelo"
 packaging_licenses "$APP/Contents/Resources/licenses"
-for pixels in 16 32 128 256 512; do
-    magick -background none "$ROOT/crates/pomelo/assets/pomelo.svg" -resize "${pixels}x${pixels}" "$STAGING/Pomelo.iconset/icon_${pixels}x${pixels}.png"
-    retina=$((pixels * 2))
-    magick -background none "$ROOT/crates/pomelo/assets/pomelo.svg" -resize "${retina}x${retina}" "$STAGING/Pomelo.iconset/icon_${pixels}x${pixels}@2x.png"
-done
-iconutil -c icns "$STAGING/Pomelo.iconset" -o "$APP/Contents/Resources/pomelo.icns"
+# Pre-rendered from pomelo.svg; regenerate it when the SVG changes (see crates/pomelo/assets/README.md).
+cp "$ROOT/crates/pomelo/assets/pomelo.icns" "$APP/Contents/Resources/pomelo.icns"
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

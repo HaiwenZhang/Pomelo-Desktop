@@ -151,7 +151,7 @@ cargo test --workspace --locked
 | macOS arm64 / x64 | `.dmg` | `scripts/build-macos.sh` |
 | Ubuntu 24.04+ amd64 / arm64 | `.deb`、`.tar.gz` | `scripts/build-ubuntu.sh` |
 
-macOS 打包需要 ImageMagick，Windows 需要 Inno Setup 6，Ubuntu 需要 `dpkg-dev` 和 `desktop-file-utils`。产物输出到 `dist`。脚本支持 `--offline`、`--toolchain NAME`、`--output-dir PATH` 和 `--binary PATH`。macOS 默认 ad-hoc 签名（`MACOS_SIGNING_IDENTITY` 选择钥匙串中的签名身份），最低支持 macOS 14.0。Ubuntu 发布版在 24.04 上构建以保持其 ABI 基线。
+Windows 打包需要 Inno Setup 6，Ubuntu 需要 `dpkg-dev` 和 `desktop-file-utils`。产物输出到 `dist`。脚本支持 `--offline`、`--toolchain NAME`、`--output-dir PATH` 和 `--binary PATH`。macOS 默认 ad-hoc 签名（`MACOS_SIGNING_IDENTITY` 选择钥匙串中的签名身份），最低支持 macOS 14.0。Ubuntu 发布版在 24.04 上构建以保持其 ABI 基线。
 
 推送与工作区版本一致的 `vX.Y.Z` 标签会触发[发布流程](.github/workflows/release.yml)，构建全部平台并发布安装包和 `SHA256SUMS`。
 

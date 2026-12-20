@@ -151,7 +151,7 @@ cargo test --workspace --locked
 | macOS arm64 / x64 | `.dmg` | `scripts/build-macos.sh` |
 | Ubuntu 24.04+ amd64 / arm64 | `.deb`, `.tar.gz` | `scripts/build-ubuntu.sh` |
 
-macOS packaging needs ImageMagick, Windows needs Inno Setup 6, Ubuntu needs `dpkg-dev` and `desktop-file-utils`. Output goes to `dist`. The scripts accept `--offline`, `--toolchain NAME`, `--output-dir PATH` and `--binary PATH`. macOS builds default to ad-hoc signing (`MACOS_SIGNING_IDENTITY` selects a keychain identity) with a macOS 14.0 minimum. Ubuntu releases are built on 24.04 to keep its ABI baseline.
+Windows packaging needs Inno Setup 6, Ubuntu needs `dpkg-dev` and `desktop-file-utils`. Output goes to `dist`. The scripts accept `--offline`, `--toolchain NAME`, `--output-dir PATH` and `--binary PATH`. macOS builds default to ad-hoc signing (`MACOS_SIGNING_IDENTITY` selects a keychain identity) with a macOS 14.0 minimum. Ubuntu releases are built on 24.04 to keep its ABI baseline.
 
 Pushing a `vX.Y.Z` tag that matches the workspace version runs the [release workflow](.github/workflows/release.yml), which builds every platform and publishes the packages with `SHA256SUMS`.
 
