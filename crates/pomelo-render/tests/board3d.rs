@@ -1744,3 +1744,62 @@ fn all_3d_solids_and_lods_have_positive_outward_ccw_signed_volume() {
         }
     }
 }
+
+#[test]
+fn preview_layers_zero_copy_subset_preserves_stackup_heights_and_matches_layer_subset() {
+    let mut input = source();
+    // Add an inner layer L2 between L0 and L1.
+    input.layers.insert(
+        1,
+        Layer {
+            id: LayerId(2),
+            name: "Inner".into(),
+            function: LayerFunction::Conductor,
+            color: "#33aa33".into(),
+            source_flags: None,
+        },
+    );
+    input.segments.push(Segment {
+        id: ObjectId(77),
+        track_id: ObjectId(77),
+        layer: LayerId(2),
+        net: NetId(1),
+        a: Point::new(0.0, 2.0),
+        b: Point::new(4.0, 2.0),
+        width: 0.25,
+        arc: None,
+        bond_wire: None,
+    });
+    for via in &mut input.vias {
+        let mut pads = via.pads.to_vec();
+        pads.push(Pad::circle(LayerId(2), 0.7));
+        via.pads = pads.into();
+    }
+    let outer: std::collections::BTreeSet<LayerId> = [LayerId(0), LayerId(1)].into_iter().collect();
+    let cancel = CancellationToken::default();
+    let stackup = PreviewStackup::default();
+    let zero_copy =
+        PreparedBoard3d::preview_layers(&input, stackup, &outer, SolidLimits::default(), &cancel)
+            .unwrap();
+    let cloned = PreparedBoard3d::preview(
+        &pomelo_render::scene::board3d::layer_subset(&input, &outer),
+        stackup,
+        SolidLimits::default(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(zero_copy.warning_count, 0);
+    assert_eq!(zero_copy.bounds, cloned.bounds);
+    assert_eq!(zero_copy.sources.len(), cloned.sources.len());
+    assert_eq!(zero_copy.index_count(), cloned.index_count());
+    assert_eq!(zero_copy.layers, vec![LayerId(0), LayerId(2), LayerId(1)]);
+    // Inner layer segment must not be present, while outer layers keep full board thickness [-0.8, 0.8].
+    assert!(
+        !zero_copy
+            .sources
+            .iter()
+            .any(|s| s.object == SelectedObject::Segment(ObjectId(77)))
+    );
+    assert!((zero_copy.bounds.max[2] - 0.8).abs() < 1e-9);
+    assert!((zero_copy.bounds.min[2] + 0.8).abs() < 1e-9);
+}

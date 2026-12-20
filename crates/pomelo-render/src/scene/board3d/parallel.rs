@@ -39,6 +39,17 @@ impl PreparedBoard3d {
         cancel: &CancellationToken,
         max_workers: usize,
     ) -> Result<Self, SolidPrepareError> {
+        Self::preview_with_workers_and_layers(board, preview, None, limits, cancel, max_workers)
+    }
+
+    pub(super) fn preview_with_workers_and_layers(
+        board: &BoardScene,
+        preview: PreviewStackup,
+        included: Option<&std::collections::BTreeSet<LayerId>>,
+        limits: SolidLimits,
+        cancel: &CancellationToken,
+        max_workers: usize,
+    ) -> Result<Self, SolidPrepareError> {
         cancel.check().map_err(|e| Builder::error(e.into()))?;
         let workers = max_workers.clamp(1, worker_limit());
         let work = board
@@ -54,7 +65,7 @@ impl PreparedBoard3d {
             .saturating_add(board.pins.iter().map(|p| p.pads.len()).sum::<usize>())
             .saturating_add(board.vias.iter().map(|v| v.pads.len() + 1).sum::<usize>());
         if workers > 1 && work >= 10_000 {
-            match Self::prepare_parallel(board, preview, limits, cancel, workers) {
+            match Self::prepare_parallel(board, preview, included, limits, cancel, workers) {
                 // A skewed layer or a small allowance can outgrow its share. Drop all
                 // partial outputs before retrying with the original serial budget.
                 Err(e) if memory_error(&e) => {}
@@ -62,12 +73,13 @@ impl PreparedBoard3d {
             }
         }
         let _permit = Permit::acquire(cancel)?;
-        Self::preview_partition(board, preview, limits, cancel, None)
+        Self::preview_partition(board, preview, limits, cancel, None, included)
     }
 
     fn prepare_parallel(
         board: &BoardScene,
         preview: PreviewStackup,
+        included: Option<&std::collections::BTreeSet<LayerId>>,
         limits: SolidLimits,
         cancel: &CancellationToken,
         workers: usize,
@@ -75,12 +87,16 @@ impl PreparedBoard3d {
         let copper_layers: Vec<LayerId> = board
             .layers
             .iter()
-            .filter(|l| l.id.is_copper() && l.function != LayerFunction::Dielectric)
+            .filter(|l| {
+                l.id.is_copper()
+                    && l.function != LayerFunction::Dielectric
+                    && included.is_none_or(|set| set.contains(&l.id))
+            })
             .map(|l| l.id)
             .collect();
         if copper_layers.len() < 2 {
             let _permit = Permit::acquire(cancel)?;
-            return Self::preview_partition(board, preview, limits, cancel, None);
+            return Self::preview_partition(board, preview, limits, cancel, None, included);
         }
         // Build shared pin-hole spatial index ONCE and pre-bucket all board elements
         // by layer in a single pass, instead of repeating both per worker layer.
@@ -137,16 +153,13 @@ impl PreparedBoard3d {
                     buckets[idx].weight = buckets[idx].weight.saturating_add(32);
                 }
             }
-            if via.drill_shape.plated && via.drill_shape.pad().is_some() {
+            if via.drill_shape.plated
+                && via.drill_shape.pad().is_some()
+                && included.is_none_or(|set| via.pads.iter().any(|p| set.contains(&p.layer)))
+            {
                 let target_idx = via
                     .start_layer
-                    .zip(via.end_layer)
-                    .and_then(|(a, b)| {
-                        layer_index
-                            .get(&a)
-                            .copied()
-                            .filter(|_| layer_index.contains_key(&b))
-                    })
+                    .and_then(|a| layer_index.get(&a).copied())
                     .unwrap_or(0);
                 buckets[target_idx].via_bodies.push(via_idx);
                 buckets[target_idx].weight = buckets[target_idx].weight.saturating_add(32);
@@ -220,6 +233,7 @@ impl PreparedBoard3d {
                                     },
                                     cancel,
                                     Some(layer),
+                                    included,
                                     Some(shared_holes),
                                     Some(&buckets[order]),
                                     false,

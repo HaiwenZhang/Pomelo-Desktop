@@ -323,7 +323,34 @@ impl PreparedBoard3d {
         limits: SolidLimits,
         cancel: &CancellationToken,
     ) -> Result<Self, SolidPrepareError> {
-        Self::preview_with_workers(board, preview, limits, cancel, parallel::worker_limit())
+        Self::preview_with_workers_and_layers(
+            board,
+            preview,
+            None,
+            limits,
+            cancel,
+            parallel::worker_limit(),
+        )
+    }
+
+    /// Zero-copy preparation of a subset of conductor layers while retaining the
+    /// full board stackup heights so layer Z positions remain identical when streaming
+    /// additional layers in later.
+    pub fn preview_layers(
+        board: &BoardScene,
+        preview: PreviewStackup,
+        included: &std::collections::BTreeSet<LayerId>,
+        limits: SolidLimits,
+        cancel: &CancellationToken,
+    ) -> Result<Self, SolidPrepareError> {
+        Self::preview_with_workers_and_layers(
+            board,
+            preview,
+            Some(included),
+            limits,
+            cancel,
+            parallel::worker_limit(),
+        )
     }
 
     fn preview_partition(
@@ -332,8 +359,11 @@ impl PreparedBoard3d {
         limits: SolidLimits,
         cancel: &CancellationToken,
         only: Option<LayerId>,
+        included: Option<&std::collections::BTreeSet<LayerId>>,
     ) -> Result<Self, SolidPrepareError> {
-        Self::preview_partition_inner(board, preview, limits, cancel, only, None, None, true)
+        Self::preview_partition_inner(
+            board, preview, limits, cancel, only, included, None, None, true,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -343,6 +373,7 @@ impl PreparedBoard3d {
         mut limits: SolidLimits,
         cancel: &CancellationToken,
         only: Option<LayerId>,
+        included: Option<&std::collections::BTreeSet<LayerId>>,
         shared_holes: Option<&SharedHoles>,
         bucket: Option<&LayerBucket>,
         build_spatial_index: bool,
@@ -455,6 +486,9 @@ impl PreparedBoard3d {
             }
             Ok(())
         };
+        let layer_allowed = |layer: LayerId| {
+            only.is_none_or(|l| l == layer) && included.is_none_or(|set| set.contains(&layer))
+        };
         if let Some(bucket) = bucket {
             for &seg_idx in &bucket.segments {
                 cancel.check().map_err(|e| fail(e.into()))?;
@@ -467,7 +501,7 @@ impl PreparedBoard3d {
             for (seg_idx, segment) in board.segments.iter().enumerate() {
                 cancel.check().map_err(|e| fail(e.into()))?;
                 if let Some(&z) = heights.get(&segment.layer)
-                    && only.is_none_or(|layer| layer == segment.layer)
+                    && layer_allowed(segment.layer)
                 {
                     process_segment(seg_idx, segment, z, &mut builder, &mut eligible_straight)?;
                 }
@@ -541,7 +575,7 @@ impl PreparedBoard3d {
             for zone in &board.zones {
                 cancel.check().map_err(|e| fail(e.into()))?;
                 if let Some(&z) = heights.get(&zone.layer)
-                    && only.is_none_or(|layer| layer == zone.layer)
+                    && layer_allowed(zone.layer)
                 {
                     process_zone(zone, z, &mut builder)?;
                 }
@@ -581,7 +615,7 @@ impl PreparedBoard3d {
                 };
                 for pad in &pin.pads {
                     if let Some(&z) = heights.get(&pad.layer)
-                        && only.is_none_or(|layer| layer == pad.layer)
+                        && layer_allowed(pad.layer)
                     {
                         builder.add_pad(
                             PadSolidSource {
@@ -706,7 +740,7 @@ impl PreparedBoard3d {
                     .and_then(|(a, b)| Some((a, b, *heights.get(&a)?, *heights.get(&b)?)));
                 for pad in via.pads.iter() {
                     if let Some(&z) = heights.get(&pad.layer)
-                        && only.is_none_or(|layer| layer == pad.layer)
+                        && layer_allowed(pad.layer)
                     {
                         builder.add_pad(
                             PadSolidSource {
@@ -721,16 +755,22 @@ impl PreparedBoard3d {
                         )?;
                     }
                 }
+                let via_included =
+                    included.is_none_or(|set| via.pads.iter().any(|p| set.contains(&p.layer)));
                 if via.drill_shape.plated
                     && via.drill_shape.pad().is_some()
+                    && via_included
                     && only.is_none_or(|layer| layer == span.map_or(layers[0], |s| s.0))
                 {
                     add_via_body(via, &mut builder)?;
                 }
             }
         }
+        let dielectric_owner = included
+            .and_then(|set| layers.iter().copied().find(|l| set.contains(l)))
+            .unwrap_or(layers[0]);
         if preview.dielectric
-            && only.is_none_or(|layer| layer == layers[0])
+            && only.is_none_or(|layer| layer == dielectric_owner)
             && let Some(ring) = outline_ring(board, preview.chord_mm)
             && let Ok(template_mesh) = pomelo_core::copper::CopperMesh::build(
                 &[ring],
@@ -1828,7 +1868,15 @@ pub fn layer_subset(
             .vias
             .iter()
             .filter(|v| pin_pads(&v.pads))
-            .cloned()
+            .map(|v| pomelo_core::model::Via {
+                pads: v
+                    .pads
+                    .iter()
+                    .filter(|pad| layers.contains(&pad.layer))
+                    .cloned()
+                    .collect(),
+                ..v.clone()
+            })
             .collect(),
         zones: board
             .zones
