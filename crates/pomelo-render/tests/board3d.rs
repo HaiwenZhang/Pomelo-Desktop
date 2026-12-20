@@ -854,29 +854,25 @@ fn parallel_preparation_preserves_geometry_ownership_and_empty_layer_warnings() 
             );
         }
     }
-    // Tiny per-layer shares must fall back without discarding geometry. The full
-    // serial allowance can still hold this board.
-    let budget = serial.allocation_bytes() * 2 + 128 * 1024;
-    let constrained = PreparedBoard3d::preview_with_workers(
-        &input,
-        PreviewStackup::default(),
-        SolidLimits {
-            max_allocation_bytes: budget,
-            ..Default::default()
-        },
-        &cancel,
-        4,
-    )
-    .unwrap();
-    assert_eq!(signature(&serial), signature(&constrained));
-    assert_eq!(
-        serial.sources.iter().map(|s| s.object).collect::<Vec<_>>(),
-        constrained
-            .sources
-            .iter()
-            .map(|s| s.object)
-            .collect::<Vec<_>>()
-    );
+    // Tight budgets must still produce identical geometry within the limit (falling
+    // back to serial when per-worker shares cannot fit).
+    let budget = serial.allocation_bytes() * 5 / 4 + 128 * 1024;
+    for workers in [2usize, 4] {
+        let constrained = PreparedBoard3d::preview_with_workers(
+            &input,
+            PreviewStackup::default(),
+            SolidLimits {
+                max_allocation_bytes: budget,
+                ..Default::default()
+            },
+            &cancel,
+            workers,
+        )
+        .unwrap();
+        assert!(constrained.allocation_bytes() <= budget);
+        assert_eq!(signature(&serial), signature(&constrained));
+        assert_eq!(constrained.warning_count, serial.warning_count);
+    }
     cancel.cancel();
     assert!(
         PreparedBoard3d::preview_with_workers(
