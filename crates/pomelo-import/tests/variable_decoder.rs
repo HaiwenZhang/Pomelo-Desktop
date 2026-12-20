@@ -67,7 +67,7 @@ fn fixture(version: u16, kind: u8, size: usize) -> (Vec<u8>, RecordSpan) {
     (
         bytes,
         RecordSpan {
-            offset: FileOffset(START as u32),
+            offset: FileOffset(START as u64),
             byte_length: size as u32,
             key: RecordKey(key),
             record_type: kind,

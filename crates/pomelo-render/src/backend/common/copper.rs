@@ -25,9 +25,12 @@ pub(crate) struct CopperDrawOptions<'a> {
 }
 
 pub(crate) const UPLOAD_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+/// Default resident VRAM cap for lazily-loaded board copper layers (512 MiB).
+pub(crate) const DEFAULT_MAX_RESIDENT_COPPER_GPU_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug)]
 struct PageRanges {
+    layer: pomelo_core::model::LayerId,
     vertices: std::ops::Range<usize>,
     indices: std::ops::Range<usize>,
 }
@@ -37,10 +40,38 @@ struct CopperPage {
     index_buffer: Option<Buffer>,
     vertex_uploaded: usize,
     index_uploaded: usize,
+    last_used_frame: u64,
+}
+impl CopperPage {
+    fn resident_bytes(&self) -> usize {
+        let vertex_bytes = if self.vertex_buffer.is_some() {
+            self.ranges.vertices.len() * size_of::<CopperVertex>()
+        } else {
+            0
+        };
+        let index_bytes = if self.index_buffer.is_some() {
+            self.ranges.indices.len() * 4
+        } else {
+            0
+        };
+        vertex_bytes + index_bytes
+    }
+
+    fn is_fully_uploaded(&self) -> bool {
+        self.vertex_uploaded == self.ranges.vertices.len()
+            && self.index_uploaded == self.ranges.indices.len()
+    }
+
+    fn evict(&mut self) {
+        self.vertex_buffer = None;
+        self.index_buffer = None;
+        self.vertex_uploaded = 0;
+        self.index_uploaded = 0;
+    }
 }
 
-// Pack in source geometry order, which can differ from layer draw order. Each
-// batch stays together so exterior, holes and parity rings share one stencil.
+// Pack in source geometry order, never mixing distinct layers in one page so
+// hidden layers can stay unallocated or be evicted independently by LRU.
 fn page_ranges(
     source: &PreparedCopper,
     vertex_limit: usize,
@@ -76,7 +107,8 @@ fn page_ranges(
             index_limit * 4
         );
         if let Some(page) = pages.last_mut().filter(|page| {
-            page.vertices.end == vertices.start
+            page.layer == batch.layer
+                && page.vertices.end == vertices.start
                 && page.indices.end == indices.start
                 && vertices.end - page.vertices.start <= vertex_limit
                 && indices.end - page.indices.start <= index_limit
@@ -85,7 +117,11 @@ fn page_ranges(
             page.indices.end = indices.end;
         } else {
             pages.try_reserve(1)?;
-            pages.push(PageRanges { vertices, indices });
+            pages.push(PageRanges {
+                layer: batch.layer,
+                vertices,
+                indices,
+            });
         }
         batch_pages[index] = pages.len() - 1;
     }
@@ -104,18 +140,41 @@ pub(crate) struct UploadedCopper {
 }
 impl UploadedCopper {
     pub fn new(source: Arc<PreparedCopper>, device: &Device<'_>) -> anyhow::Result<Self> {
-        Self::new_with_limits(
+        Self::new_with_options(
             source,
             device,
             device.buffer_limit(false),
             device.buffer_limit(true),
+            true,
         )
     }
+
+    pub fn new_lazy(source: Arc<PreparedCopper>, device: &Device<'_>) -> anyhow::Result<Self> {
+        Self::new_with_options(
+            source,
+            device,
+            device.buffer_limit(false),
+            device.buffer_limit(true),
+            false,
+        )
+    }
+
+    #[cfg_attr(not(all(test, target_os = "linux")), allow(dead_code))]
     fn new_with_limits(
         source: Arc<PreparedCopper>,
         device: &Device<'_>,
         vertex_bytes: usize,
         index_bytes: usize,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_options(source, device, vertex_bytes, index_bytes, true)
+    }
+
+    fn new_with_options(
+        source: Arc<PreparedCopper>,
+        device: &Device<'_>,
+        vertex_bytes: usize,
+        index_bytes: usize,
+        eager: bool,
     ) -> anyhow::Result<Self> {
         let mut counts = BTreeMap::new();
         for batch in &source.batches {
@@ -141,18 +200,24 @@ impl UploadedCopper {
         let mut pages = Vec::new();
         pages.try_reserve_exact(ranges.len())?;
         for ranges in ranges {
-            let vertex_buffer = if ranges.vertices.is_empty() {
-                None
+            let (vertex_buffer, index_buffer) = if eager {
+                let vertex_buffer =
+                    if ranges.vertices.is_empty() {
+                        None
+                    } else {
+                        Some(device.buffer_empty(
+                            ranges.vertices.len() * size_of::<CopperVertex>(),
+                            false,
+                        )?)
+                    };
+                let index_buffer = if ranges.indices.is_empty() {
+                    None
+                } else {
+                    Some(device.buffer_empty(ranges.indices.len() * 4, true)?)
+                };
+                (vertex_buffer, index_buffer)
             } else {
-                Some(
-                    device
-                        .buffer_empty(ranges.vertices.len() * size_of::<CopperVertex>(), false)?,
-                )
-            };
-            let index_buffer = if ranges.indices.is_empty() {
-                None
-            } else {
-                Some(device.buffer_empty(ranges.indices.len() * 4, true)?)
+                (None, None)
             };
             pages.push(CopperPage {
                 ranges,
@@ -160,6 +225,7 @@ impl UploadedCopper {
                 index_buffer,
                 vertex_uploaded: 0,
                 index_uploaded: 0,
+                last_used_frame: 0,
             });
         }
         Ok(Self {
@@ -178,6 +244,18 @@ impl UploadedCopper {
             .map(|page| page.vertex_uploaded * size_of::<CopperVertex>() + page.index_uploaded * 4)
             .sum()
     }
+    pub fn resident_bytes(&self) -> usize {
+        self.pages.iter().map(CopperPage::resident_bytes).sum()
+    }
+    pub fn is_uploaded_for_layers(
+        &self,
+        visible_layers: Option<&BTreeSet<pomelo_core::model::LayerId>>,
+    ) -> bool {
+        self.pages
+            .iter()
+            .filter(|page| visible_layers.is_none_or(|layers| layers.contains(&page.ranges.layer)))
+            .all(CopperPage::is_fully_uploaded)
+    }
     #[cfg(all(test, target_os = "macos"))]
     pub fn upload_next(&mut self, context: &NativeGpuContext<'_>) -> anyhow::Result<()> {
         let mut budget = UPLOAD_BYTES_PER_FRAME;
@@ -188,10 +266,45 @@ impl UploadedCopper {
         context: &NativeGpuContext<'_>,
         budget: &mut usize,
     ) -> anyhow::Result<()> {
+        let _ = self.upload_with_budget_for_layers(context, budget, None, 0, usize::MAX)?;
+        Ok(())
+    }
+    /// Lazily allocate and stream only visible layers' copper pages, then LRU-evict
+    /// non-visible layers if total resident GPU buffer bytes exceed `max_resident_bytes`.
+    /// Returns `(bytes_uploaded, residency_changed)`.
+    pub fn upload_with_budget_for_layers(
+        &mut self,
+        context: &NativeGpuContext<'_>,
+        budget: &mut usize,
+        visible_layers: Option<&BTreeSet<pomelo_core::model::LayerId>>,
+        frame_seq: u64,
+        max_resident_bytes: usize,
+    ) -> anyhow::Result<(usize, bool)> {
+        let mut uploaded_now = 0usize;
+        let mut changed = false;
         for page in &mut self.pages {
-            if *budget == 0 {
-                break;
+            if visible_layers.is_some_and(|layers| !layers.contains(&page.ranges.layer)) {
+                continue;
             }
+            page.last_used_frame = frame_seq;
+            if *budget == 0 {
+                continue;
+            }
+            if !page.ranges.vertices.is_empty() && page.vertex_buffer.is_none() {
+                page.vertex_buffer = Some(context.device.buffer_empty(
+                    page.ranges.vertices.len() * size_of::<CopperVertex>(),
+                    false,
+                )?);
+            }
+            if !page.ranges.indices.is_empty() && page.index_buffer.is_none() {
+                page.index_buffer = Some(
+                    context
+                        .device
+                        .buffer_empty(page.ranges.indices.len() * 4, true)?,
+                );
+            }
+            let before_v = page.vertex_uploaded;
+            let before_i = page.index_uploaded;
             if let Some(buffer) = &page.vertex_buffer {
                 upload_slice(
                     &context.device,
@@ -228,8 +341,38 @@ impl UploadedCopper {
                     },
                 )?;
             }
+            let dv = page.vertex_uploaded - before_v;
+            let di = page.index_uploaded - before_i;
+            if dv != 0 || di != 0 {
+                uploaded_now += dv * size_of::<CopperVertex>() + di * 4;
+                changed = true;
+            }
         }
-        Ok(())
+        if let Some(visible) = visible_layers {
+            let mut resident = self.resident_bytes();
+            if resident > max_resident_bytes {
+                let mut candidates: Vec<(usize, u64)> = self
+                    .pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, page)| {
+                        !visible.contains(&page.ranges.layer) && page.resident_bytes() > 0
+                    })
+                    .map(|(idx, page)| (idx, page.last_used_frame))
+                    .collect();
+                candidates.sort_by_key(|&(_, last_used)| last_used);
+                for (idx, _) in candidates {
+                    if resident <= max_resident_bytes {
+                        break;
+                    }
+                    let bytes = self.pages[idx].resident_bytes();
+                    self.pages[idx].evict();
+                    resident = resident.saturating_sub(bytes);
+                    changed = true;
+                }
+            }
+        }
+        Ok((uploaded_now, changed))
     }
 }
 

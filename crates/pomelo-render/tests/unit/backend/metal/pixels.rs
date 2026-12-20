@@ -899,3 +899,113 @@ fn metal_board_cache_zoom_warps_during_motion_and_settles_exact() {
     let expected = draw_board_frame(&raw, &queue, &mut fresh, &frame);
     assert_eq!(settled, expected);
 }
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic lazy layer residency verification"]
+fn metal_lazy_layer_copper_residency_uploads_visible_layers_and_evicts_lru_hidden_layers() {
+    use pomelo_core::{
+        copper::{CopperMesh, MeshLimits},
+        model::{LayerId, NetId, ObjectId, Point, Zone, ZoneKind},
+        task::CancellationToken,
+    };
+    use std::collections::BTreeSet;
+
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let square = |x: f64| {
+        vec![
+            Point::new(x, 0.0),
+            Point::new(x + 10.0, 0.0),
+            Point::new(x + 10.0, 10.0),
+            Point::new(x, 10.0),
+        ]
+    };
+    let zones: Vec<Zone> = [0u32, 1, 2]
+        .into_iter()
+        .map(|layer| Zone {
+            id: ObjectId(layer + 1),
+            layer: LayerId(layer),
+            net: NetId(1),
+            kind: ZoneKind::Static,
+            paths: vec![],
+            mesh: CopperMesh::build(
+                &[square(f64::from(layer) * 15.0)],
+                &[],
+                &MeshLimits::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap(),
+        })
+        .collect();
+    let prepared = std::sync::Arc::new(
+        crate::copper::PreparedCopper::build(
+            &zones,
+            crate::copper::CopperLimits::default(),
+            &CancellationToken::default(),
+        )
+        .unwrap(),
+    );
+    let per_layer_bytes = prepared.upload_bytes() / 3;
+    assert!(per_layer_bytes > 0);
+
+    let command = queue.new_command_buffer();
+    let color = target(&raw);
+    let paint = gpui::MetalPaintContext {
+        target: gpu_target(1.0),
+        device: &raw,
+        command_buffer: command,
+        color_target: &color,
+        color_format: MTLPixelFormat::RGBA8Unorm,
+    };
+    let context = NativeGpuContext {
+        device: Device::new(&paint),
+        viewport: [SIDE as f32; 2],
+        bounds: paint.target.bounds,
+        content_mask: gpui::ContentMask {
+            bounds: paint.target.clip,
+        },
+    };
+
+    let mut uploaded =
+        crate::backend::copper_pipeline::UploadedCopper::new_lazy(prepared, &context.device)
+            .unwrap();
+    assert_eq!(uploaded.resident_bytes(), 0);
+    assert_eq!(uploaded.uploaded_bytes(), 0);
+
+    // Frame 1: only Layer 0 is visible -> only Layer 0 allocates and uploads.
+    let layer0: BTreeSet<LayerId> = [LayerId(0)].into_iter().collect();
+    let mut budget = 1024 * 1024;
+    let (bytes1, changed1) = uploaded
+        .upload_with_budget_for_layers(&context, &mut budget, Some(&layer0), 1, per_layer_bytes)
+        .unwrap();
+    assert!(changed1);
+    assert_eq!(bytes1, per_layer_bytes);
+    assert_eq!(uploaded.resident_bytes(), per_layer_bytes);
+    assert!(uploaded.is_uploaded_for_layers(Some(&layer0)));
+    let layer1: BTreeSet<LayerId> = [LayerId(1)].into_iter().collect();
+    assert!(!uploaded.is_uploaded_for_layers(Some(&layer1)));
+
+    // Frame 2: switch to Layer 1 with budget = 1 layer -> Layer 1 uploads and Layer 0 is LRU-evicted.
+    let mut budget = 1024 * 1024;
+    let (bytes2, changed2) = uploaded
+        .upload_with_budget_for_layers(&context, &mut budget, Some(&layer1), 2, per_layer_bytes)
+        .unwrap();
+    assert!(changed2);
+    assert_eq!(bytes2, per_layer_bytes);
+    assert_eq!(uploaded.resident_bytes(), per_layer_bytes);
+    assert!(uploaded.is_uploaded_for_layers(Some(&layer1)));
+    assert!(
+        !uploaded.is_uploaded_for_layers(Some(&layer0)),
+        "hidden Layer 0 should be evicted once resident VRAM exceeds cap"
+    );
+
+    // Frame 3: switch back to Layer 0 -> re-uploads cleanly and evicts Layer 1.
+    let mut budget = 1024 * 1024;
+    let (bytes3, changed3) = uploaded
+        .upload_with_budget_for_layers(&context, &mut budget, Some(&layer0), 3, per_layer_bytes)
+        .unwrap();
+    assert!(changed3);
+    assert_eq!(bytes3, per_layer_bytes);
+    assert!(uploaded.is_uploaded_for_layers(Some(&layer0)));
+    assert!(!uploaded.is_uploaded_for_layers(Some(&layer1)));
+}

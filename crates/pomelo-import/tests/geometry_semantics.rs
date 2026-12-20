@@ -82,7 +82,7 @@ fn origin() -> ReferenceLocation {
 fn arc_record(center_x: f64, center_y: f64, clockwise: bool) -> LocatedRecord {
     LocatedRecord {
         span: RecordSpan {
-            offset: FileOffset(START as u32),
+            offset: FileOffset(START as u64),
             byte_length: 84,
             key: RecordKey(42),
             record_type: 1,
@@ -496,7 +496,7 @@ fn indexed_offset_lookup_can_decode_zero_key_records_but_not_interior_bytes() {
     );
     assert_eq!(
         database
-            .get_at_offset(FileOffset(START as u32), &context(&token))
+            .get_at_offset(FileOffset(START as u64), &context(&token))
             .unwrap()
             .unwrap()
             .span
@@ -505,7 +505,7 @@ fn indexed_offset_lookup_can_decode_zero_key_records_but_not_interior_bytes() {
     );
     assert!(
         database
-            .get_at_offset(FileOffset(START as u32 + 4), &context(&token))
+            .get_at_offset(FileOffset(START as u64 + 4), &context(&token))
             .unwrap()
             .is_none()
     );

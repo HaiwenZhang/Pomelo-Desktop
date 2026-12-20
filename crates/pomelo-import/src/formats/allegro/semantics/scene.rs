@@ -34,9 +34,15 @@ pub struct SceneLimits {
 }
 impl Default for SceneLimits {
     fn default() -> Self {
+        let max_output_bytes = usize::try_from(crate::scaled_memory_budget(
+            2,
+            4 * 1024 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
+        ))
+        .unwrap_or(usize::MAX);
         Self {
-            max_output_bytes: 4 * 1024 * 1024 * 1024,
-            max_objects: 16_000_000,
+            max_output_bytes,
+            max_objects: 64_000_000,
             networks: NetworkLimits::default(),
             placement: PlacementLimits::default(),
             copper: CopperLimits::default(),

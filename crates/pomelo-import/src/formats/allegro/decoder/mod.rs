@@ -105,6 +105,50 @@ impl<'a> RecordDecoder<'a> {
         )
     }
 
+    /// Decode fixed or variable records from a pre-fetched byte window covering
+    /// `[span.offset .. span.offset + span.byte_length]` (used for paged out-of-core sources).
+    pub(crate) fn decode_window(
+        window: &[u8],
+        total_len: usize,
+        header: &BrdHeader,
+        encoding: TextEncoding,
+        span: &RecordSpan,
+        limits: &DecodeLimits,
+        context: &ImportContext<'_>,
+    ) -> Result<DecodedRecord, ImportError> {
+        context.check_cancelled()?;
+        let start = span.offset.0 as usize;
+        if !start.is_multiple_of(4) {
+            return Err(ImportError::UnalignedRecord(start));
+        }
+        let end = start
+            .checked_add(span.byte_length as usize)
+            .filter(|&end| end <= total_len && window.len() == span.byte_length as usize)
+            .ok_or(ImportError::OutOfBounds {
+                offset: start,
+                requested: span.byte_length as usize,
+                length: total_len,
+            })?;
+        let mut reader = Reader::with_base_offset(window, start, encoding);
+        Self::decode_reader(
+            &mut reader,
+            header,
+            span,
+            start,
+            end,
+            context,
+            |reader, kind| {
+                if variable::supports(kind) {
+                    variable::read(reader, kind, header, limits, context)
+                        .map(DecodedRecord::Variable)
+                } else {
+                    fixed::read(reader, kind, header.version, limits).map(DecodedRecord::Fixed)
+                }
+            },
+            DecodedRecord::key,
+        )
+    }
+
     fn decode_with<T>(
         &self,
         span: &RecordSpan,
@@ -127,7 +171,30 @@ impl<'a> RecordDecoder<'a> {
             })?;
         let mut reader = Reader::new(&self.bytes[..end], self.encoding);
         reader.seek(start)?;
-        let kind = reader.record_type(self.header.version)?;
+        Self::decode_reader(
+            &mut reader,
+            self.header,
+            span,
+            start,
+            end,
+            context,
+            read,
+            key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_reader<T>(
+        reader: &mut Reader<'_>,
+        header: &BrdHeader,
+        span: &RecordSpan,
+        start: usize,
+        end: usize,
+        context: &ImportContext<'_>,
+        read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T, ImportError>,
+        key: impl Fn(&T) -> super::index::RecordKey,
+    ) -> Result<T, ImportError> {
+        let kind = reader.record_type(header.version)?;
         if kind != span.record_type {
             return Err(ImportError::InvalidRecord {
                 offset: start,
@@ -135,7 +202,7 @@ impl<'a> RecordDecoder<'a> {
                 value: u64::from(kind),
             });
         }
-        let record = read(&mut reader, kind).map_err(|error| match error {
+        let record = read(reader, kind).map_err(|error| match error {
             ImportError::OutOfBounds {
                 offset, requested, ..
             } => ImportError::InvalidRecord {

@@ -185,7 +185,7 @@ impl<'a> PlacementDecoder<'a> {
             key,
             &[0x2d],
             ReferenceLocation {
-                offset: super::super::index::FileOffset(origin as u32),
+                offset: super::super::index::FileOffset(origin as u64),
                 field: "Footprint",
             },
             context,

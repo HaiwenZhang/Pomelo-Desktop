@@ -40,7 +40,7 @@ impl BoardImporter for AllegroImporter {
             context,
         )?;
         let identity = pomelo_core::view_state::SourceIdentity {
-            sha256: crate::source::content_sha256(database.source_bytes(), context)?,
+            sha256: database.content_sha256(context)?,
             format: "allegro".into(),
             encoding: database.encoding().tag().into(),
         };

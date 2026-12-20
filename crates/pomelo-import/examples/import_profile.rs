@@ -15,6 +15,7 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut paths = Vec::<PathBuf>::new();
     let mut workers = 0usize;
+    let mut cache_dir = None::<PathBuf>;
     while let Some(arg) = args.next() {
         if arg == "--mesh-workers" {
             workers = args
@@ -22,13 +23,18 @@ fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("missing --mesh-workers value"))?
                 .to_string_lossy()
                 .parse()?;
+        } else if arg == "--cache-dir" {
+            cache_dir =
+                Some(PathBuf::from(args.next().ok_or_else(|| {
+                    anyhow::anyhow!("missing --cache-dir value")
+                })?));
         } else {
             paths.push(PathBuf::from(arg));
         }
     }
     anyhow::ensure!(
         !paths.is_empty(),
-        "usage: import_profile [--mesh-workers N] <board> ..."
+        "usage: import_profile [--mesh-workers N] [--cache-dir DIR] <board> ..."
     );
     for path in paths {
         let cancel = CancellationToken::default();
@@ -49,20 +55,25 @@ fn main() -> anyhow::Result<()> {
             &context,
         )?;
         println!(
-            "case={} stage=source_index elapsed_us={}",
+            "case={} stage=source_index elapsed_us={} paged={}",
             path.display(),
-            started.elapsed().as_micros()
+            started.elapsed().as_micros(),
+            database.is_paged(),
         );
         let hash_started = Instant::now();
-        let hash = pomelo_import::source::content_sha256(database.source_bytes(), &context)?;
+        let hash = database.content_sha256(&context)?;
         let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
         println!(
             "case={} stage=hash elapsed_us={} sha256={hash}",
             path.display(),
             hash_started.elapsed().as_micros()
         );
+        let cache = cache_dir
+            .clone()
+            .map(pomelo_import::cache::TriangulationCache::new);
         let scene = SceneBuilder::new(&database, SceneLimits::default())
             .with_mesh_workers(workers)
+            .with_triangulation_cache(cache)
             .build_with_stage_observer(&context, &|stage, elapsed| {
                 println!(
                     "case={} stage={stage} elapsed_us={}",

@@ -218,7 +218,21 @@ fn format_importer_persists_and_reuses_triangulation_cache() {
     let directory = tempfile::tempdir().unwrap();
     let cache_dir = directory.path().join("tri-cache");
     let path = directory.path().join("board.kicad_pcb");
-    std::fs::write(&path, KICAD).unwrap();
+    // Build a 160-vertex polygon so selective caching persists it into a .ptri2 shard.
+    let mut pts = String::new();
+    for i in 0..160 {
+        let angle = f64::from(i) * std::f64::consts::TAU / 160.0;
+        let radius = if i % 2 == 0 { 10.0 } else { 9.5 };
+        pts.push_str(&format!(
+            " (xy {:.4} {:.4})",
+            radius * angle.cos(),
+            radius * angle.sin()
+        ));
+    }
+    let board = format!(
+        "(kicad_pcb\n  (version 20260206)\n  (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))\n  (net 1 \"GND\")\n  (zone (net \"GND\")\n    (filled_polygon (layer \"F.Cu\") (pts{pts}))))\n"
+    );
+    std::fs::write(&path, board).unwrap();
     let cancel = CancellationToken::default();
     let options = ImportOptions {
         triangulation_cache_dir: Some(cache_dir.clone()),
@@ -233,9 +247,13 @@ fn format_importer_persists_and_reuses_triangulation_cache() {
     let cached_files: Vec<_> = std::fs::read_dir(&cache_dir)
         .unwrap()
         .flatten()
-        .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("ptri"))
+        .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("ptri2"))
         .collect();
-    assert_eq!(cached_files.len(), 1, "first import should write one .ptri");
+    assert_eq!(
+        cached_files.len(),
+        1,
+        "first import should write one .ptri2 shard"
+    );
 
     let second = FormatImporter.import(&path, &options, &context).unwrap();
     assert_eq!(first.scene.zones.len(), second.scene.zones.len());

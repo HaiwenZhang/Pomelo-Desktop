@@ -1,7 +1,12 @@
-//! Allegro numeric byte order and absolute four-byte string alignment.
+//! Allegro numeric byte order, absolute four-byte string alignment, and paged sequential reads.
 
-use crate::{ImportContext, ImportError, TextEncoding};
-use std::cell::RefCell;
+use crate::{
+    ImportContext, ImportError, TextEncoding,
+    source::{BrdSource, PagedFile},
+};
+use std::{borrow::Cow, cell::RefCell};
+
+const SEQUENTIAL_WINDOW_BYTES: usize = 1024 * 1024;
 
 /// Only text fields enter the detector; never feed record keys, padding or model payloads.
 struct TextSample {
@@ -43,8 +48,23 @@ impl TextSample {
     }
 }
 
+enum ReaderBacking<'a> {
+    Slice {
+        bytes: &'a [u8],
+        base: usize,
+        end: usize,
+    },
+    Paged {
+        file: &'a PagedFile,
+        window: Vec<u8>,
+        window_start: usize,
+        window_len: usize,
+        total_len: usize,
+    },
+}
+
 pub struct Reader<'a> {
-    bytes: &'a [u8],
+    backing: ReaderBacking<'a>,
     offset: usize,
     encoding: TextEncoding,
     packed_flags: Option<(usize, u16)>,
@@ -54,12 +74,61 @@ pub struct Reader<'a> {
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8], encoding: TextEncoding) -> Self {
         Self {
-            bytes,
+            backing: ReaderBacking::Slice {
+                bytes,
+                base: 0,
+                end: bytes.len(),
+            },
             offset: 0,
             encoding,
             packed_flags: None,
             sample: None,
         }
+    }
+
+    /// Read a slice representing `[base_offset .. base_offset + bytes.len()]` of a larger file,
+    /// preserving absolute file offsets and 4-byte alignment checks.
+    pub(super) fn with_base_offset(
+        bytes: &'a [u8],
+        base_offset: usize,
+        encoding: TextEncoding,
+    ) -> Self {
+        Self {
+            backing: ReaderBacking::Slice {
+                bytes,
+                base: base_offset,
+                end: base_offset.saturating_add(bytes.len()),
+            },
+            offset: base_offset,
+            encoding,
+            packed_flags: None,
+            sample: None,
+        }
+    }
+
+    pub(super) fn from_source(source: &'a BrdSource, encoding: TextEncoding) -> Self {
+        match source {
+            BrdSource::Memory(bytes) => Self::new(bytes, encoding),
+            BrdSource::Paged(file) => Self {
+                backing: ReaderBacking::Paged {
+                    file,
+                    window: vec![0u8; SEQUENTIAL_WINDOW_BYTES],
+                    window_start: 0,
+                    window_len: 0,
+                    total_len: file.len() as usize,
+                },
+                offset: 0,
+                encoding,
+                packed_flags: None,
+                sample: None,
+            },
+        }
+    }
+
+    pub(super) fn detecting_source(source: &'a BrdSource) -> Self {
+        let mut reader = Self::from_source(source, TextEncoding::Windows1252);
+        reader.sample = Some(RefCell::new(TextSample::new()));
+        reader
     }
 
     pub(super) fn detecting(bytes: &'a [u8]) -> Self {
@@ -79,30 +148,39 @@ impl<'a> Reader<'a> {
     }
 
     pub fn length(&self) -> usize {
-        self.bytes.len()
+        match &self.backing {
+            ReaderBacking::Slice { end, .. } => *end,
+            ReaderBacking::Paged { total_len, .. } => *total_len,
+        }
     }
 
     pub fn ensure(&self, count: usize) -> Result<(), ImportError> {
+        let length = self.length();
         if self
             .offset
             .checked_add(count)
-            .is_none_or(|end| end > self.bytes.len())
+            .is_none_or(|end| end > length)
         {
             return Err(ImportError::OutOfBounds {
                 offset: self.offset,
                 requested: count,
-                length: self.bytes.len(),
+                length,
             });
         }
         Ok(())
     }
 
     pub fn seek(&mut self, offset: usize) -> Result<(), ImportError> {
-        if offset > self.bytes.len() {
+        let length = self.length();
+        let min_offset = match &self.backing {
+            ReaderBacking::Slice { base, .. } => *base,
+            ReaderBacking::Paged { .. } => 0,
+        };
+        if offset < min_offset || offset > length {
             return Err(ImportError::OutOfBounds {
                 offset,
                 requested: 0,
-                length: self.bytes.len(),
+                length,
             });
         }
         self.offset = offset;
@@ -115,10 +193,96 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    fn read_byte_at(&mut self, pos: usize) -> Result<u8, ImportError> {
+        let length = self.length();
+        if pos >= length {
+            return Err(ImportError::OutOfBounds {
+                offset: pos,
+                requested: 1,
+                length,
+            });
+        }
+        match &mut self.backing {
+            ReaderBacking::Slice { bytes, base, .. } => Ok(bytes[pos - *base]),
+            ReaderBacking::Paged {
+                file,
+                window,
+                window_start,
+                window_len,
+                ..
+            } => {
+                if pos < *window_start || pos >= *window_start + *window_len {
+                    let read = file.read_window(pos as u64, window)?;
+                    *window_start = pos;
+                    *window_len = read;
+                    if read == 0 {
+                        return Err(ImportError::OutOfBounds {
+                            offset: pos,
+                            requested: 1,
+                            length,
+                        });
+                    }
+                }
+                Ok(window[pos - *window_start])
+            }
+        }
+    }
+
+    fn copy_into(&mut self, pos: usize, dest: &mut [u8]) -> Result<(), ImportError> {
+        let count = dest.len();
+        let length = self.length();
+        if pos.checked_add(count).is_none_or(|end| end > length) {
+            return Err(ImportError::OutOfBounds {
+                offset: pos,
+                requested: count,
+                length,
+            });
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        match &mut self.backing {
+            ReaderBacking::Slice { bytes, base, .. } => {
+                let start = pos - *base;
+                dest.copy_from_slice(&bytes[start..start + count]);
+                Ok(())
+            }
+            ReaderBacking::Paged {
+                file,
+                window,
+                window_start,
+                window_len,
+                ..
+            } => {
+                if pos >= *window_start && pos + count <= *window_start + *window_len {
+                    let start = pos - *window_start;
+                    dest.copy_from_slice(&window[start..start + count]);
+                    return Ok(());
+                }
+                if count <= window.len() {
+                    let read = file.read_window(pos as u64, window)?;
+                    *window_start = pos;
+                    *window_len = read;
+                    if read < count {
+                        return Err(ImportError::OutOfBounds {
+                            offset: pos,
+                            requested: count,
+                            length,
+                        });
+                    }
+                    dest.copy_from_slice(&window[..count]);
+                    Ok(())
+                } else {
+                    file.read_range(pos as u64, dest)
+                }
+            }
+        }
+    }
+
     fn read<const N: usize>(&mut self) -> Result<[u8; N], ImportError> {
         self.ensure(N)?;
         let mut result = [0; N];
-        result.copy_from_slice(&self.bytes[self.offset..self.offset + N]);
+        self.copy_into(self.offset, &mut result)?;
         self.offset += N;
         Ok(result)
     }
@@ -130,10 +294,33 @@ impl<'a> Reader<'a> {
             return Ok(self.u8()? as u8);
         }
         self.ensure(2)?;
-        let tag = u16::from_le_bytes([self.bytes[self.offset], self.bytes[self.offset + 1]]);
+        let mut raw = [0u8; 2];
+        self.copy_into(self.offset, &mut raw)?;
+        let tag = u16::from_le_bytes(raw);
         self.packed_flags = Some((self.offset + 1, tag & 0x3ff));
         self.offset += 1;
         Ok((tag >> 10) as u8)
+    }
+
+    /// Scan past aligned zero gaps permitted between V180+ record groups.
+    /// Returns `Ok(Some(next_offset))` if a valid record tag follows on a 4-byte boundary.
+    pub(super) fn scan_v180_zero_gap(
+        &mut self,
+        mut on_chunk: impl FnMut(usize) -> Result<(), ImportError>,
+    ) -> Result<Option<usize>, ImportError> {
+        let length = self.length();
+        let mut next = self.offset;
+        while next < length {
+            let byte = self.read_byte_at(next)?;
+            if byte != 0 {
+                return Ok((next.is_multiple_of(4) && byte <= 0x3e).then_some(next));
+            }
+            if next.is_multiple_of(64 * 1024) {
+                on_chunk(next)?;
+            }
+            next += 1;
+        }
+        Ok(None)
     }
 
     /// Logical byte values can exceed 255 for a packed V15 flags byte.
@@ -196,40 +383,90 @@ impl<'a> Reader<'a> {
     pub fn fixed_string(&mut self, length: usize) -> Result<String, ImportError> {
         self.ensure(length)?;
         let start = self.offset;
-        let bytes = &self.bytes[start..start + length];
-        let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(length);
-        let value = self.decode(&bytes[..end], start)?;
+        let value = match &self.backing {
+            ReaderBacking::Slice { bytes, base, .. } => {
+                let slice = &bytes[start - *base..start - *base + length];
+                let end = slice.iter().position(|&byte| byte == 0).unwrap_or(length);
+                self.decode(&slice[..end], start)?
+            }
+            ReaderBacking::Paged { .. } => {
+                let mut buf = vec![0u8; length];
+                self.copy_into(start, &mut buf)?;
+                let end = buf.iter().position(|&byte| byte == 0).unwrap_or(length);
+                self.decode(&buf[..end], start)?
+            }
+        };
         self.skip(length)?;
         self.align()?;
         Ok(value)
     }
 
-    /// Borrow opaque bytes, retaining embedded NULs and absolute four-byte alignment.
-    pub fn bytes(&mut self, length: usize) -> Result<&'a [u8], ImportError> {
+    /// Borrow or read opaque bytes, retaining embedded NULs and absolute four-byte alignment.
+    pub fn bytes(&mut self, length: usize) -> Result<Cow<'a, [u8]>, ImportError> {
         self.ensure(length)?;
         let start = self.offset;
+        let out = match &self.backing {
+            ReaderBacking::Slice { bytes, base, .. } => {
+                Cow::Borrowed(&bytes[start - *base..start - *base + length])
+            }
+            ReaderBacking::Paged { .. } => {
+                let mut buf = vec![0u8; length];
+                self.copy_into(start, &mut buf)?;
+                Cow::Owned(buf)
+            }
+        };
         self.skip(length)?;
         self.align()?;
-        Ok(&self.bytes[start..start + length])
+        Ok(out)
     }
 
     pub fn cstring(&mut self) -> Result<String, ImportError> {
         let start = self.offset;
-        let end = (start..self.bytes.len())
-            .find(|&position| {
-                self.packed_flags
-                    .filter(|(flag_position, _)| *flag_position == position)
-                    .map_or(self.bytes[position] == 0, |(_, flags)| flags == 0)
-            })
-            .ok_or(ImportError::OutOfBounds {
-                offset: self.bytes.len(),
-                requested: 1,
-                length: self.bytes.len(),
-            })?;
-        let value = self.decode(&self.bytes[start..end], start)?;
-        self.offset = end + 1;
-        self.align()?;
-        Ok(value)
+        let length = self.length();
+        match &self.backing {
+            ReaderBacking::Slice { bytes, base, .. } => {
+                let base = *base;
+                let end = (start..length)
+                    .find(|&position| {
+                        self.packed_flags
+                            .filter(|(flag_position, _)| *flag_position == position)
+                            .map_or(bytes[position - base] == 0, |(_, flags)| flags == 0)
+                    })
+                    .ok_or(ImportError::OutOfBounds {
+                        offset: length,
+                        requested: 1,
+                        length,
+                    })?;
+                let value = self.decode(&bytes[start - base..end - base], start)?;
+                self.offset = end + 1;
+                self.align()?;
+                Ok(value)
+            }
+            ReaderBacking::Paged { .. } => {
+                let mut buf = Vec::new();
+                let mut pos = start;
+                while pos < length {
+                    let byte = self.read_byte_at(pos)?;
+                    let is_nul = self
+                        .packed_flags
+                        .filter(|(flag_position, _)| *flag_position == pos)
+                        .map_or(byte == 0, |(_, flags)| flags == 0);
+                    if is_nul {
+                        let value = self.decode(&buf, start)?;
+                        self.offset = pos + 1;
+                        self.align()?;
+                        return Ok(value);
+                    }
+                    buf.push(byte);
+                    pos += 1;
+                }
+                Err(ImportError::OutOfBounds {
+                    offset: length,
+                    requested: 1,
+                    length,
+                })
+            }
+        }
     }
 
     /// String-table path: bounded allocation and cancellation during long byte scans.
@@ -239,20 +476,48 @@ impl<'a> Reader<'a> {
         context: &ImportContext<'_>,
     ) -> Result<String, ImportError> {
         let start = self.offset;
-        let available = self.bytes.len() - start;
+        let length = self.length();
+        let available = length - start;
         let budget = available.min(max_bytes.saturating_add(1));
-        for chunk_start in (0..budget).step_by(64 * 1024) {
-            context.check_cancelled()?;
-            let chunk_end = budget.min(chunk_start + 64 * 1024);
-            if let Some(index) = self.bytes[start + chunk_start..start + chunk_end]
-                .iter()
-                .position(|&byte| byte == 0)
-            {
-                let end = start + chunk_start + index;
-                let value = self.decode(&self.bytes[start..end], start)?;
-                self.offset = end + 1;
-                self.align()?;
-                return Ok(value);
+        match &self.backing {
+            ReaderBacking::Slice { bytes, base, .. } => {
+                let base = *base;
+                for chunk_start in (0..budget).step_by(64 * 1024) {
+                    context.check_cancelled()?;
+                    let chunk_end = budget.min(chunk_start + 64 * 1024);
+                    if let Some(index) = bytes[start - base + chunk_start..start - base + chunk_end]
+                        .iter()
+                        .position(|&byte| byte == 0)
+                    {
+                        let end = start + chunk_start + index;
+                        let value = self.decode(&bytes[start - base..end - base], start)?;
+                        self.offset = end + 1;
+                        self.align()?;
+                        return Ok(value);
+                    }
+                }
+            }
+            ReaderBacking::Paged { .. } => {
+                let mut buf = Vec::new();
+                let mut scanned = 0usize;
+                let mut chunk = [0u8; 4096];
+                while scanned < budget {
+                    if scanned.is_multiple_of(64 * 1024) {
+                        context.check_cancelled()?;
+                    }
+                    let take = (budget - scanned).min(chunk.len());
+                    self.copy_into(start + scanned, &mut chunk[..take])?;
+                    if let Some(index) = chunk[..take].iter().position(|&byte| byte == 0) {
+                        buf.extend_from_slice(&chunk[..index]);
+                        let end = start + scanned + index;
+                        let value = self.decode(&buf, start)?;
+                        self.offset = end + 1;
+                        self.align()?;
+                        return Ok(value);
+                    }
+                    buf.extend_from_slice(&chunk[..take]);
+                    scanned += take;
+                }
             }
         }
         if available > max_bytes {
@@ -262,9 +527,9 @@ impl<'a> Reader<'a> {
             })
         } else {
             Err(ImportError::OutOfBounds {
-                offset: self.bytes.len(),
+                offset: length,
                 requested: 1,
-                length: self.bytes.len(),
+                length,
             })
         }
     }

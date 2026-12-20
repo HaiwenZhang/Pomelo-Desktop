@@ -62,7 +62,7 @@ pub(super) struct BaseKey {
     pub fallback_color_bits: [u32; 4],
     pub object_colors: Option<Arc<ObjectColors>>,
     pub source_ptrs: [usize; 12],
-    pub upload_sig: [u64; 16],
+    pub upload_sig: [u64; 17],
 }
 
 impl PartialEq for BaseKey {
@@ -107,7 +107,7 @@ impl BaseKey {
         frame: &BoardFrame,
         target_size: [u32; 2],
         rect: Rect,
-        upload_sig: [u64; 16],
+        upload_sig: [u64; 17],
     ) -> Self {
         let bounds = context.bounds;
         Self {
@@ -189,7 +189,7 @@ impl BoardCache {
         &mut self,
         context: &NativeGpuContext<'_>,
         frame: &BoardFrame,
-        upload_sig: [u64; 16],
+        upload_sig: [u64; 17],
         mut render_base: impl FnMut(Option<Camera>) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         if !context.device.supports_board_cache() {

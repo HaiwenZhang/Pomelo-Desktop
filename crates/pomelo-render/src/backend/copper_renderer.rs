@@ -30,6 +30,7 @@ pub struct CopperTelemetry {
     curve_cached_bytes: AtomicU64,
     curve_lifetime_uploaded_bytes: AtomicU64,
     curve_revision: AtomicU64,
+    residency_revision: AtomicU64,
 }
 #[derive(Debug, serde::Serialize)]
 pub struct CopperStatistics {
@@ -75,11 +76,21 @@ pub struct CopperRenderer {
     curves: BTreeMap<pomelo_core::model::ObjectId, UploadedCopper>,
     telemetry: Arc<CopperTelemetry>,
     static_shapes_fill_solid: bool,
+    lazy_layers: bool,
+    frame_seq: u64,
+    max_resident_gpu_bytes: usize,
 }
 impl CopperRenderer {
     fn is_uploaded(&self, source: &Arc<PreparedCopper>) -> bool {
+        self.is_uploaded_for_layers(source, None)
+    }
+    fn is_uploaded_for_layers(
+        &self,
+        source: &Arc<PreparedCopper>,
+        visible_layers: Option<&BTreeSet<pomelo_core::model::LayerId>>,
+    ) -> bool {
         self.uploaded.as_ref().is_some_and(|cache| {
-            Arc::ptr_eq(&cache.source, source) && cache.uploaded_bytes() == source.upload_bytes()
+            Arc::ptr_eq(&cache.source, source) && cache.is_uploaded_for_layers(visible_layers)
         })
     }
     pub fn new(telemetry: Arc<CopperTelemetry>) -> Self {
@@ -90,6 +101,16 @@ impl CopperRenderer {
             telemetry,
             // Standalone geometry callers and custom pad meshes retain solid fill.
             static_shapes_fill_solid: true,
+            lazy_layers: false,
+            frame_seq: 0,
+            max_resident_gpu_bytes: usize::MAX,
+        }
+    }
+    pub(super) fn new_lazy(telemetry: Arc<CopperTelemetry>, max_resident_gpu_bytes: usize) -> Self {
+        Self {
+            lazy_layers: true,
+            max_resident_gpu_bytes,
+            ..Self::new(telemetry)
         }
     }
 
@@ -123,6 +144,17 @@ impl CopperRenderer {
         allow_upload: bool,
         budget: &mut usize,
     ) -> anyhow::Result<bool> {
+        self.prepare_with_budget_for_layers(context, source, allow_upload, budget, None)
+    }
+
+    fn prepare_with_budget_for_layers(
+        &mut self,
+        context: &NativeGpuContext<'_>,
+        source: &Arc<PreparedCopper>,
+        allow_upload: bool,
+        budget: &mut usize,
+        visible_layers: Option<&BTreeSet<pomelo_core::model::LayerId>>,
+    ) -> anyhow::Result<bool> {
         let changed = self
             .uploaded
             .as_ref()
@@ -141,23 +173,47 @@ impl CopperRenderer {
                 .store(0, Ordering::Relaxed);
             self.telemetry.uploaded_bytes.store(0, Ordering::Release);
             self.telemetry.visible_zones.store(0, Ordering::Relaxed);
+            self.telemetry
+                .residency_revision
+                .fetch_add(1, Ordering::AcqRel);
             if !allow_upload {
                 return Ok(false);
             }
-            self.uploaded = Some(UploadedCopper::new(Arc::clone(source), &context.device)?);
+            let uploaded = if self.lazy_layers && visible_layers.is_some() {
+                UploadedCopper::new_lazy(Arc::clone(source), &context.device)?
+            } else {
+                UploadedCopper::new(Arc::clone(source), &context.device)?
+            };
+            self.uploaded = Some(uploaded);
             self.telemetry.cache_builds.fetch_add(1, Ordering::Relaxed);
         }
         let cache = self.uploaded.as_mut().context("GPU_COPPER_CACHE_MISSING")?;
         if allow_upload {
-            let before = cache.uploaded_bytes();
-            let result = cache.upload_with_budget(context, budget);
-            self.telemetry
-                .lifetime_uploaded_bytes
-                .fetch_add((cache.uploaded_bytes() - before) as u64, Ordering::Relaxed);
+            self.frame_seq = self.frame_seq.wrapping_add(1);
+            let (uploaded_now, residency_changed) = cache.upload_with_budget_for_layers(
+                context,
+                budget,
+                if self.lazy_layers {
+                    visible_layers
+                } else {
+                    None
+                },
+                self.frame_seq,
+                self.max_resident_gpu_bytes,
+            )?;
+            if uploaded_now > 0 {
+                self.telemetry
+                    .lifetime_uploaded_bytes
+                    .fetch_add(uploaded_now as u64, Ordering::Relaxed);
+            }
             self.telemetry
                 .uploaded_bytes
                 .store(cache.uploaded_bytes() as u64, Ordering::Release);
-            result?;
+            if residency_changed {
+                self.telemetry
+                    .residency_revision
+                    .fetch_add(1, Ordering::AcqRel);
+            }
         }
         if source.index_count() == 0 {
             return Ok(false);
@@ -431,7 +487,10 @@ impl BoardRenderer {
             traces: TraceRenderer::new(traces),
             drawings: TraceRenderer::new(drawings),
             texts: TraceRenderer::new(texts),
-            copper: CopperRenderer::new(copper),
+            copper: CopperRenderer::new_lazy(
+                copper,
+                super::copper_pipeline::DEFAULT_MAX_RESIDENT_COPPER_GPU_BYTES,
+            ),
             pads: super::PadRenderer::new(pads),
             custom_pads: CopperRenderer::new(custom_pads),
             custom_outlines: TraceRenderer::new(Arc::new(TraceTelemetry::default())),
@@ -485,8 +544,21 @@ impl BoardRenderer {
     /// Text, labels and optional curve-LOD caches are intentionally outside this proof.
     #[cfg(all(test, target_os = "windows"))]
     pub(super) fn geometry_is_uploaded(&self, frame: &BoardFrame) -> bool {
+        let visible_copper_layers: BTreeSet<pomelo_core::model::LayerId> = frame
+            .copper
+            .batches
+            .iter()
+            .map(|batch| batch.layer)
+            .filter(|&layer| {
+                frame
+                    .display
+                    .category_visible(layer, pomelo_core::display::DisplayCategory::Zone)
+            })
+            .collect();
         self.traces.is_uploaded(&frame.traces.tracks)
-            && self.copper.is_uploaded(&frame.copper)
+            && self
+                .copper
+                .is_uploaded_for_layers(&frame.copper, Some(&visible_copper_layers))
             && frame.pads.as_ref().is_none_or(|source| {
                 self.pads.is_uploaded(source)
                     && source
@@ -530,10 +602,20 @@ impl NativeGpuRenderer for BoardRenderer {
         let mut category_us = [[0u64; 11]; 3];
         let mut category_primary_draw_calls = [[[0u64; 4]; 11]; 3];
         self.copper.static_shapes_fill_solid = frame.display.static_shapes_fill_solid;
+        let visible_copper_layers: BTreeSet<pomelo_core::model::LayerId> = frame
+            .copper
+            .batches
+            .iter()
+            .map(|batch| batch.layer)
+            .filter(|&layer| frame.display.category_visible(layer, Category::Zone))
+            .collect();
         // Defer copper uploads until this exact trace source is uploaded. Combined application
         // upload traffic remains <= 4 MiB/frame, including scene revisions and device recovery.
         let allow_copper_upload = self.traces.is_uploaded(&frame.traces.tracks);
-        let allow_pad_upload = allow_copper_upload && self.copper.is_uploaded(&frame.copper);
+        let allow_pad_upload = allow_copper_upload
+            && self
+                .copper
+                .is_uploaded_for_layers(&frame.copper, Some(&visible_copper_layers));
         let allow_custom_upload = allow_pad_upload
             && frame
                 .pads
@@ -629,11 +711,12 @@ impl NativeGpuRenderer for BoardRenderer {
         let mut upload_budget = super::copper_pipeline::UPLOAD_BYTES_PER_FRAME;
         self.traces
             .prepare_with_budget(context, &frame.traces, &mut upload_budget)?;
-        let copper_ready = self.copper.prepare_with_budget(
+        let copper_ready = self.copper.prepare_with_budget_for_layers(
             context,
             &frame.copper,
             allow_copper_upload,
             &mut upload_budget,
+            Some(&visible_copper_layers),
         )?;
         if allow_pad_upload && let Some(pads) = &frame.pads {
             self.pads
@@ -807,6 +890,10 @@ impl NativeGpuRenderer for BoardRenderer {
         let upload_sig = [
             self.traces.statistics().uploaded_instances,
             self.copper.telemetry.uploaded_bytes.load(Ordering::Acquire),
+            self.copper
+                .telemetry
+                .residency_revision
+                .load(Ordering::Acquire),
             self.copper
                 .telemetry
                 .curve_uploaded_bytes
