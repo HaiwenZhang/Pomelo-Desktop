@@ -207,6 +207,7 @@ pub(super) fn fixture() -> BoardFrame {
         ),
         copper_opacity: 99.0 / 255.0,
         layer_order: Arc::new(vec![bottom, top]),
+        navigating: false,
         glyphs: None,
         labels: None,
         curves: None,

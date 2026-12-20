@@ -374,7 +374,7 @@ impl Pipeline {
             [x, dx, y, dy].into_iter().all(f32::is_finite),
             "GPU_PAD_CAMERA_CENTER"
         );
-        let clip = bounds.intersect(&context.content_mask.bounds);
+        let clip = context.clip_bounds();
         let rect = Rect {
             left: clip.origin.x.0.floor().max(0.0) as i32,
             top: clip.origin.y.0.floor().max(0.0) as i32,

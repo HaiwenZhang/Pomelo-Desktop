@@ -19,6 +19,7 @@ struct Out {
     @location(3) @interpolate(flat) arc: vec4f,
     @location(4) @interpolate(flat) flags: vec4u,
     @location(5) @interpolate(flat) tint: vec4f,
+    @location(6) @interpolate(flat) priority: u32,
 }
 
 @vertex
@@ -41,7 +42,13 @@ fn vertex_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u3
     if u.view.z != 0.0 && t.ids.w != 0u && (t.flags.w & 4u) == 0u {
         material = vec4f(pcb_net_color(t.ids.w), material.a);
     }
-    o.tint = select(material, u.highlight, selected && (t.flags.w & 4u) == 0u);
+    let is_highlighted = selected && (t.flags.w & 4u) == 0u;
+    o.tint = select(material, u.highlight, is_highlighted);
+    o.priority = select(0u, 1u, is_highlighted || (u.batch.w & 16u) != 0u);
+    if (u.batch.w & 64u) != 0u && o.priority == 0u {
+        o.position = vec4f(-4.0, -4.0, 0.0, 1.0);
+        return o;
+    }
     if t.flags.x == 0u && !any(lo >= hi) && length((o.b.xy + o.b.zw) - (o.a.xy + o.a.zw)) * u.view.x / u.viewport.z > 16384.0 {
         let dx = ds_add(o.b.xz, - o.a.xz);
         let dy = ds_add(o.b.yw, - o.a.yw);
@@ -57,11 +64,11 @@ fn vertex_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u3
     return o;
 }
 
-fn fragment_color(i: Out) -> vec4f {
+fn trace_sdf(i: Out) -> vec3f {
     if clipped(i.position.xy) {
-        discard;
+        return vec3f(-1.0, 0.0, 0.0);
     }
-    let dynamic_base = (i.flags.w & 128u) != 0u && u.view.w < 0.5 && u.batch.w != 0u;
+    let dynamic_base = (i.flags.w & 128u) != 0u && u.view.w < 0.5 && (u.batch.w & 15u) != 0u;
     let screen = board_position(i.position.xy);
     let a = delta(screen, i.a);
     let b = delta(screen, i.b);
@@ -96,6 +103,17 @@ fn fragment_color(i: Out) -> vec4f {
     let aa = select(px * 0.65, 0.5 / u.view.x, dynamic_base);
     distance -= select(select(max(width * 0.5, px * 0.5), px * 0.65, (i.flags.w & 8u) != 0u), 0.5 / u.view.x, dynamic_base);
     let alpha = 1.0 - smoothstep(- aa, aa, distance);
+    return vec3f(alpha, distance, px);
+}
+
+fn fragment_color(i: Out) -> vec4f {
+    let sdf = trace_sdf(i);
+    if sdf.x < 0.0 {
+        discard;
+    }
+    let alpha = sdf.x;
+    let distance = sdf.y;
+    let px = sdf.z;
     if u.view.w > 0.5 {
         let edge = 1.0 - smoothstep(px * 0.6, px * 1.6, abs(distance));
         let logical = i.position.xy / u.viewport.z;

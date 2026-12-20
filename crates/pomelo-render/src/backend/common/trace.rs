@@ -2,7 +2,10 @@
 pub use super::super::instances::InstanceSource;
 use super::super::{TraceFrame, board};
 use super::Rect;
-use super::driver::{Buffer, Draw, Pipeline as GpuPipeline, StencilMode};
+use super::driver::{
+    Buffer, Draw, Pipeline as GpuPipeline, StencilMode, TraceBatchDraw, TraceCompositeUniforms,
+    TraceScratch, TraceUnionPipeline,
+};
 use super::net_runs::NetRuns;
 use super::pad_overlay::OverlayKey;
 use super::pad_visibility::Accepted;
@@ -247,18 +250,24 @@ const _: () = assert!(std::mem::offset_of!(Uniforms, batch) == 96);
 
 pub(crate) struct Pipeline {
     pipeline: GpuPipeline,
+    union: Option<TraceUnionPipeline>,
+    scratch: RefCell<Option<TraceScratch>>,
     atlas: Option<std::collections::BTreeMap<u16, super::driver::Atlas>>,
 }
 impl Pipeline {
     pub fn new(device: &Device<'_>) -> anyhow::Result<Self> {
         Ok(Self {
             pipeline: device.pipeline(super::Shader::Trace)?,
+            union: Some(device.trace_union_pipeline()?),
+            scratch: RefCell::new(None),
             atlas: None,
         })
     }
     pub fn new_text(device: &Device<'_>) -> anyhow::Result<Self> {
         Ok(Self {
             pipeline: device.pipeline(super::Shader::Text)?,
+            union: None,
+            scratch: RefCell::new(None),
             atlas: None,
         })
     }
@@ -275,6 +284,8 @@ impl Pipeline {
         }
         Ok(Self {
             pipeline: device.pipeline(super::Shader::Label)?,
+            union: None,
+            scratch: RefCell::new(None),
             atlas: Some(atlas),
         })
     }
@@ -319,7 +330,7 @@ impl Pipeline {
             [x, dx, y, dy].into_iter().all(f32::is_finite),
             "GPU_TRACE_CAMERA_CENTER"
         );
-        let clip = bounds.intersect(&context.content_mask.bounds);
+        let clip = context.clip_bounds();
         let rect = Rect {
             left: clip.origin.x.0.floor().max(0.0) as i32,
             top: clip.origin.y.0.floor().max(0.0) as i32,
@@ -341,6 +352,10 @@ impl Pipeline {
                 .map_or((0, 0, [0.0; 4]), |(net, color)| {
                     (net.0, u32::from(net.0 != 0), color)
                 }),
+        };
+        let base_batch_flags = match scope {
+            board::TraceScope::ZoneOutlines(_) => 1,
+            _ => 0,
         };
         let mut uniforms = Uniforms {
             viewport: [
@@ -364,17 +379,16 @@ impl Pipeline {
                 frame.pass as u8 as f32,
             ],
             color: frame.fallback_color,
-            batch: [
-                0,
-                selection_id,
-                selection_kind,
-                match scope {
-                    board::TraceScope::ZoneOutlines(_) => 1,
-                    _ => 0,
-                },
-            ],
+            batch: [0, selection_id, selection_kind, base_batch_flags],
             highlight,
         };
+        let use_union = self.union.is_some()
+            && !context.device.in_stencil_scope()
+            && matches!(scope, board::TraceScope::All | board::TraceScope::Layer(_));
+        let mut union_draws: Vec<TraceBatchDraw<'_, Buffer>> = Vec::new();
+        let mut has_priority = false;
+        let mut multi_color = false;
+        let mut first_color: Option<[f32; 4]> = None;
         let mut draws = 0;
         #[cfg(not(test))]
         let legacy = false;
@@ -447,6 +461,17 @@ impl Pipeline {
                                 )),
                             )
                         };
+                        let span_is_priority = |index: usize| {
+                            frame.pass == board::OverlayPass::Base
+                                && !batch.outline
+                                && frame.selected(
+                                    cache.source.selected_object(index),
+                                    pomelo_core::model::NetId(cache.source.selection_ids(index)[3]),
+                                    Some(pomelo_core::model::ObjectId(
+                                        cache.source.selection_ids(index)[1],
+                                    )),
+                                )
+                        };
                         let color = if overlay_key.is_some() {
                             Some(if frame.pass == board::OverlayPass::Selection {
                                 [1.0, 1.0, 1.0, 0.9]
@@ -456,6 +481,7 @@ impl Pipeline {
                         } else {
                             selected(cursor)
                         };
+                        let priority = color.is_some() && span_is_priority(cursor);
                         cursor += 1;
                         if (overlay_key.is_some()
                             && !S::MSDF
@@ -474,7 +500,10 @@ impl Pipeline {
                             cursor = end;
                         } else {
                             while cursor < end
-                                && (overlay_key.is_some() || selected(cursor) == color)
+                                && (overlay_key.is_some()
+                                    || (selected(cursor) == color
+                                        && (color.is_some() && span_is_priority(cursor))
+                                            == priority))
                                 && accepted(cursor) == accept
                                 && cache.source.atlas_page(cursor) == page
                             {
@@ -512,6 +541,33 @@ impl Pipeline {
                         };
                         uniforms.batch[2] = if color.is_some() { 0 } else { selection_kind };
                         uniforms.batch[0] = (span_start - chunk.start) as u32;
+                        uniforms.batch[3] = base_batch_flags | if priority { 16 } else { 0 };
+                        if use_union {
+                            if frame.pass == board::OverlayPass::Base && uniforms.color[3] <= 0.0 {
+                                continue;
+                            }
+                            if priority || uniforms.batch[2] != 0 {
+                                has_priority = true;
+                                multi_color = true;
+                            }
+                            if uniforms.view[2] != 0.0 {
+                                multi_color = true;
+                            }
+                            match first_color {
+                                None => first_color = Some(uniforms.color),
+                                Some(first) if first != uniforms.color => multi_color = true,
+                                _ => {}
+                            }
+                            let mut packed = [0u8; 128];
+                            packed.copy_from_slice(bytemuck::bytes_of(&uniforms));
+                            union_draws.push(TraceBatchDraw {
+                                uniforms: packed,
+                                vertices: chunk.buffer,
+                                instances: (cursor - span_start) as u32,
+                            });
+                            draws += 1;
+                            continue;
+                        }
                         context.device.draw(
                             &self.pipeline,
                             Draw {
@@ -562,6 +618,72 @@ impl Pipeline {
                     filtered(start..end)?;
                 }
             }
+        }
+        if use_union && !union_draws.is_empty() {
+            let union = self
+                .union
+                .as_ref()
+                .context("GPU_TRACE_UNION_PIPELINE_MISSING")?;
+            let tex_size = {
+                let size = context.device.target_size();
+                if size[0] > 0 && size[1] > 0 {
+                    size
+                } else {
+                    [
+                        context.viewport[0].ceil().max(1.0) as u32,
+                        context.viewport[1].ceil().max(1.0) as u32,
+                    ]
+                }
+            };
+            let mut scratch_slot = self.scratch.borrow_mut();
+            context
+                .device
+                .ensure_trace_scratch(&mut scratch_slot, tex_size)?;
+            let scratch = scratch_slot.as_ref().context("GPU_TRACE_SCRATCH_MISSING")?;
+            let use_paint = frame.pass == board::OverlayPass::Base && multi_color;
+            context
+                .device
+                .draw_trace_union_coverage(union, scratch, rect, &union_draws)?;
+            if use_paint {
+                context.device.draw_trace_union_paint(
+                    union,
+                    scratch,
+                    rect,
+                    has_priority,
+                    &union_draws,
+                )?;
+            }
+            let mode = match frame.pass {
+                board::OverlayPass::Base => u32::from(!frame.filled),
+                board::OverlayPass::Selection => 2,
+                board::OverlayPass::Hover => 3,
+                board::OverlayPass::GroupHover => 4,
+            };
+            let composite = TraceCompositeUniforms {
+                viewport: [
+                    context.viewport[0],
+                    context.viewport[1],
+                    frame.scale_factor,
+                    0.0,
+                ],
+                canvas: [bounds.origin.x.0, bounds.origin.y.0, width, height],
+                rect: [
+                    rect.left as f32,
+                    rect.top as f32,
+                    rect.right as f32,
+                    rect.bottom as f32,
+                ],
+                color: first_color.unwrap_or(frame.fallback_color),
+                params: [mode, u32::from(use_paint), tex_size[0], tex_size[1]],
+            };
+            context.device.draw_trace_union_composite(
+                union,
+                scratch,
+                &composite,
+                frame.brightness,
+                frame.pattern.map_or([0xffff; 16], |pattern| pattern.rows()),
+                rect,
+            )?;
         }
         Ok(draws)
     }

@@ -229,6 +229,7 @@ impl BoardViewport {
                 let prepaint_started = pomelo_render::frame_timing::begin();
                 let mut label_pending = false;
                 let mut resized = false;
+                let mut navigating = false;
                 let mut labels = None;
                 let mut curves = None;
                 frame.camera = layout_view
@@ -260,7 +261,7 @@ impl BoardViewport {
                         this.request_labels(camera, width, height, cx);
                         labels = this.labels.frame();
                         label_pending = this.labels.pending;
-                        this.update_camera_motion(camera, cx);
+                        navigating = this.update_camera_motion(camera, cx);
                         camera
                     })
                     .ok();
@@ -289,6 +290,7 @@ impl BoardViewport {
                     copper,
                     copper_opacity,
                     layer_order,
+                    navigating,
                 })
             },
             move |bounds, frame, window, cx| {

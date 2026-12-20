@@ -121,6 +121,7 @@ fn warp_polygon_drill_preserves_copper_outside_the_polygon_and_reuses_its_mesh()
         drill_color: [0.0, 0.0, 1.0, 1.0],
         copper_opacity: 1.0,
         layer_order: Arc::new(vec![LayerId(0)]),
+        navigating: false,
         copper: Arc::new(
             crate::copper::PreparedCopper::build(&[], Default::default(), &cancel).unwrap(),
         ),

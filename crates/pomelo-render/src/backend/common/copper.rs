@@ -380,7 +380,7 @@ impl Pipeline {
                 && (0.0..=1.0).contains(&opacity),
             "GPU_COPPER_FRAME_INVALID"
         );
-        let clip = bounds.intersect(&context.content_mask.bounds);
+        let clip = context.clip_bounds();
         let mut uniforms = Uniforms {
             viewport: [
                 context.viewport[0],

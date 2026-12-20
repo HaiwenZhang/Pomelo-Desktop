@@ -366,6 +366,8 @@ pub struct BoardFrame {
     pub copper_opacity: f32,
     /// Back-to-front ordering. Unknown source layers are appended deterministically.
     pub layer_order: Arc<Vec<pomelo_core::model::LayerId>>,
+    /// True during active camera motion; allows pan-strip shifting and overview zoom warp.
+    pub navigating: bool,
 }
 pub struct BoardRenderer {
     placement_outlines: TraceRenderer,
@@ -382,6 +384,10 @@ pub struct BoardRenderer {
     custom_outlines: TraceRenderer,
     drills: super::PadRenderer,
     custom_drills: CopperRenderer,
+    cache_telemetry: Arc<super::board_cache::BoardCacheTelemetry>,
+    cache: Option<super::board_cache::BoardCache>,
+    cached_zones: u64,
+    cached_custom_zones: u64,
 }
 impl BoardRenderer {
     // Only sampled by the opt-in profiler. Labels, custom pads and outlines have
@@ -415,6 +421,7 @@ impl BoardRenderer {
         drawings: Arc<TraceTelemetry>,
         texts: Arc<TraceTelemetry>,
     ) -> Self {
+        let cache_telemetry = Arc::new(super::board_cache::BoardCacheTelemetry::default());
         Self {
             placements: CopperRenderer::new(Arc::new(CopperTelemetry::default())),
             placement_outlines: TraceRenderer::new(Arc::new(TraceTelemetry::default())),
@@ -430,7 +437,24 @@ impl BoardRenderer {
             custom_outlines: TraceRenderer::new(Arc::new(TraceTelemetry::default())),
             drills: super::PadRenderer::new(drills),
             custom_drills: CopperRenderer::new(Arc::new(CopperTelemetry::default())),
+            cache: Some(super::board_cache::BoardCache::new(Arc::clone(
+                &cache_telemetry,
+            ))),
+            cache_telemetry,
+            cached_zones: 0,
+            cached_custom_zones: 0,
         }
+    }
+    pub fn cache_statistics(&self) -> super::board_cache::BoardCacheStatistics {
+        self.cache_telemetry.snapshot()
+    }
+    pub fn with_cache_telemetry(
+        mut self,
+        telemetry: Arc<super::board_cache::BoardCacheTelemetry>,
+    ) -> Self {
+        self.cache = Some(super::board_cache::BoardCache::new(Arc::clone(&telemetry)));
+        self.cache_telemetry = telemetry;
+        self
     }
     pub fn with_source_stroke_telemetry(mut self, telemetry: Arc<TraceTelemetry>) -> Self {
         self.texts.set_telemetry(telemetry);
@@ -780,10 +804,36 @@ impl NativeGpuRenderer for BoardRenderer {
                 layers.push(layer);
             }
         }
-        self.copper
-            .telemetry
-            .visible_zones
-            .store(0, Ordering::Relaxed);
+        let upload_sig = [
+            self.traces.statistics().uploaded_instances,
+            self.copper.telemetry.uploaded_bytes.load(Ordering::Acquire),
+            self.copper
+                .telemetry
+                .curve_uploaded_bytes
+                .load(Ordering::Acquire),
+            self.copper.telemetry.curve_revision.load(Ordering::Acquire),
+            self.pads.statistics().uploaded_instances,
+            self.custom_pads
+                .telemetry
+                .uploaded_bytes
+                .load(Ordering::Acquire),
+            self.custom_outlines.statistics().uploaded_instances,
+            self.drills.statistics().uploaded_instances,
+            self.custom_drills
+                .telemetry
+                .uploaded_bytes
+                .load(Ordering::Acquire),
+            self.zone_outlines.statistics().uploaded_instances,
+            self.drawings.statistics().uploaded_instances,
+            self.texts.statistics().uploaded_instances,
+            self.glyphs.statistics().uploaded_instances,
+            self.labels.statistics().uploaded_instances,
+            self.placements
+                .telemetry
+                .uploaded_bytes
+                .load(Ordering::Acquire),
+            self.placement_outlines.statistics().uploaded_instances,
+        ];
         use super::board::{OverlayPass, TraceScope};
         use pomelo_core::display::{CellMode, DisplayCategory as Category, LayerPrimitive};
         let mut base = frame.traces.base();
@@ -793,16 +843,6 @@ impl NativeGpuRenderer for BoardRenderer {
         .then(|| Arc::clone(&frame.display));
         base.opacity = frame.display.global_opacity;
         base.object_filter = frame.display.object_filter;
-        let outline_calls = timing.map(|_| self.primary_draw_calls());
-        let outline_started = timing.map(|_| std::time::Instant::now());
-        self.traces
-            .draw_prepared(context, &base, TraceScope::Outline)?;
-        if let (Some(started), Some(before)) = (outline_started, outline_calls) {
-            category_us[0][Category::Outline as usize] = started.elapsed().as_micros() as u64;
-            let after = self.primary_draw_calls();
-            category_primary_draw_calls[0][Category::Outline as usize] =
-                std::array::from_fn(|index| after[index].saturating_sub(before[index]));
-        }
         let mut commands: Vec<_> = layers
             .iter()
             .copied()
@@ -822,21 +862,45 @@ impl NativeGpuRenderer for BoardRenderer {
             .collect();
         commands.push((pomelo_core::model::LayerId::UNASSIGNED, Category::Drill));
         commands.sort_by_key(|&(layer, category)| frame.display.display_rank(layer, category));
-        let mut zones = 0;
-        let mut custom_zones = 0;
-        for pass in [
-            OverlayPass::Base,
-            OverlayPass::Selection,
-            OverlayPass::Hover,
-        ] {
-            if !frame.traces.has_overlay(pass) {
-                continue;
+        let mut zones = self.cached_zones;
+        let mut custom_zones = self.cached_custom_zones;
+        let mut run_pass = |this: &mut Self,
+                            pass: OverlayPass,
+                            camera_override: Option<pomelo_core::interaction::Camera>,
+                            zones: &mut u64,
+                            custom_zones: &mut u64|
+         -> anyhow::Result<()> {
+            if pass == OverlayPass::Base {
+                let mut base_outline = base.clone();
+                if let Some(cam) = camera_override {
+                    base_outline.camera = Some(cam);
+                }
+                let outline_calls = timing.map(|_| this.primary_draw_calls());
+                let outline_started = timing.map(|_| std::time::Instant::now());
+                this.traces
+                    .draw_prepared(context, &base_outline, TraceScope::Outline)?;
+                if let (Some(started), Some(before)) = (outline_started, outline_calls) {
+                    category_us[0][Category::Outline as usize] +=
+                        started.elapsed().as_micros() as u64;
+                    let after = this.primary_draw_calls();
+                    for index in 0..4 {
+                        category_primary_draw_calls[0][Category::Outline as usize][index] +=
+                            after[index].saturating_sub(before[index]);
+                    }
+                }
+                if camera_override.is_none() {
+                    *zones = 0;
+                    *custom_zones = 0;
+                }
             }
             let mut traces = if pass == OverlayPass::Base {
                 base.clone()
             } else {
                 frame.traces.clone()
             };
+            if let Some(cam) = camera_override {
+                traces.camera = Some(cam);
+            }
             traces.filled = frame.display.filled;
             traces.object_filter = frame.display.object_filter;
             traces.pass = if pass == OverlayPass::Hover
@@ -864,7 +928,7 @@ impl NativeGpuRenderer for BoardRenderer {
                 } else {
                     1.0
                 };
-                let command_calls = timing.map(|_| self.primary_draw_calls());
+                let command_calls = timing.map(|_| this.primary_draw_calls());
                 let command_started = timing.map(|_| std::time::Instant::now());
                 // Allegro's shapes slider overrides global alpha for shape fill;
                 // ordinary geometry and labels use the independent global value.
@@ -875,19 +939,24 @@ impl NativeGpuRenderer for BoardRenderer {
                 } else {
                     frame.display.global_opacity * frame.display.layer_alpha(layer)
                 };
-                // Pads and vias drawn as outlines on this layer reuse the unfilled style.
-                traces.filled = frame.display.filled
-                    && match category {
-                        Category::Pin => {
-                            frame.display.cell_mode(layer, LayerPrimitive::Pads)
+                // Pads and vias drawn as outlines on this layer reuse the unfilled style;
+                // traces use screen-space union outlines only when their layer cell is outlined.
+                traces.filled = match category {
+                    Category::Trace => {
+                        frame.display.cell_mode(layer, LayerPrimitive::Traces) != CellMode::Outline
+                    }
+                    Category::Pin => {
+                        frame.display.filled
+                            && frame.display.cell_mode(layer, LayerPrimitive::Pads)
                                 != CellMode::Outline
-                        }
-                        Category::Via => {
-                            frame.display.cell_mode(layer, LayerPrimitive::Vias)
+                    }
+                    Category::Via => {
+                        frame.display.filled
+                            && frame.display.cell_mode(layer, LayerPrimitive::Vias)
                                 != CellMode::Outline
-                        }
-                        _ => true,
-                    };
+                    }
+                    _ => frame.display.filled,
+                };
                 let zone_opacity = frame.copper_opacity
                     * if pass == OverlayPass::Base {
                         frame.display.layer_alpha(layer)
@@ -902,7 +971,7 @@ impl NativeGpuRenderer for BoardRenderer {
                                 == CellMode::Outline =>
                     {
                         if let Some(source) = &frame.placement_outlines
-                            && self.placement_outlines.is_uploaded(source)
+                            && this.placement_outlines.is_uploaded(source)
                         {
                             let mut outline = traces.with_source(Arc::clone(source));
                             outline.net_colors = None;
@@ -910,7 +979,7 @@ impl NativeGpuRenderer for BoardRenderer {
                             outline.pattern = None;
                             outline.object_filter = Default::default();
                             outline.material_override = Some([0.85, 0.87, 0.89, 0.6]);
-                            self.placement_outlines.draw_prepared(
+                            this.placement_outlines.draw_prepared(
                                 context,
                                 &outline,
                                 TraceScope::Layer(layer),
@@ -927,18 +996,22 @@ impl NativeGpuRenderer for BoardRenderer {
                         placement.pattern = None;
                         placement.color_mode = pomelo_core::display::ColorMode::Layer;
                         if let Some(label) = &label_frame
-                            && self.labels.is_uploaded(&label.tracks)
+                            && this.labels.is_uploaded(&label.tracks)
                         {
-                            self.placements.draw_annotated(
+                            let mut label = label.clone();
+                            if let Some(cam) = camera_override {
+                                label.camera = Some(cam);
+                            }
+                            this.placements.draw_annotated(
                                 context,
                                 &placement,
                                 1.0,
                                 layer,
                                 Some(&placement_label_owners),
                                 &mut |batch| {
-                                    self.labels.draw_prepared(
+                                    this.labels.draw_prepared(
                                         context,
-                                        label,
+                                        &label,
                                         TraceScope::Labels(
                                             layer,
                                             Category::Placement,
@@ -948,15 +1021,15 @@ impl NativeGpuRenderer for BoardRenderer {
                                 },
                             )?;
                         } else {
-                            self.placements
+                            this.placements
                                 .draw_prepared(context, &placement, 1.0, Some(layer))?;
                         }
                         if let Some(source) = &frame.placement_outlines
-                            && self.placement_outlines.is_uploaded(source)
+                            && this.placement_outlines.is_uploaded(source)
                         {
                             let mut outline = placement.with_source(Arc::clone(source));
                             outline.material_override = Some([0.85, 0.87, 0.89, 0.3]);
-                            self.placement_outlines.draw_prepared(
+                            this.placement_outlines.draw_prepared(
                                 context,
                                 &outline,
                                 TraceScope::Layer(layer),
@@ -965,12 +1038,12 @@ impl NativeGpuRenderer for BoardRenderer {
                     }
                     Category::Placement if pass != OverlayPass::Base && placement_ready => {
                         if let Some(source) = &frame.placement_outlines
-                            && self.placement_outlines.is_uploaded(source)
+                            && this.placement_outlines.is_uploaded(source)
                         {
                             let mut outline = traces.with_source(Arc::clone(source));
                             outline.pattern = None;
                             outline.object_filter = Default::default();
-                            self.placement_outlines.draw_prepared(
+                            this.placement_outlines.draw_prepared(
                                 context,
                                 &outline,
                                 TraceScope::Layer(layer),
@@ -986,22 +1059,23 @@ impl NativeGpuRenderer for BoardRenderer {
                     {
                         if pass == OverlayPass::Base
                             && let Some(label) = &label_frame
-                            && self.labels.is_uploaded(&label.tracks)
+                            && this.labels.is_uploaded(&label.tracks)
                         {
-                            self.copper.draw_annotated(
+                            let mut label = label.clone();
+                            label.brightness = traces.brightness;
+                            if let Some(cam) = camera_override {
+                                label.camera = Some(cam);
+                            }
+                            this.copper.draw_annotated(
                                 context,
                                 &traces,
                                 zone_opacity,
                                 layer,
                                 Some(&zone_label_owners),
                                 &mut |batch| {
-                                    self.labels.draw_prepared(
+                                    this.labels.draw_prepared(
                                         context,
-                                        &{
-                                            let mut label = label.clone();
-                                            label.brightness = traces.brightness;
-                                            label
-                                        },
+                                        &label,
                                         TraceScope::Labels(
                                             layer,
                                             Category::Zone,
@@ -1011,20 +1085,20 @@ impl NativeGpuRenderer for BoardRenderer {
                                 },
                             )?;
                         } else {
-                            self.copper.draw_prepared(
+                            this.copper.draw_prepared(
                                 context,
                                 &traces,
                                 zone_opacity,
                                 Some(layer),
                             )?;
                         }
-                        if pass == OverlayPass::Base {
-                            zones += self.copper.telemetry.visible_zones.load(Ordering::Relaxed);
+                        if pass == OverlayPass::Base && camera_override.is_none() {
+                            *zones += this.copper.telemetry.visible_zones.load(Ordering::Relaxed);
                         }
                     }
                     Category::ZoneOutline if frame.display.show_copper => {
                         if let Some(source) = &outline_frame
-                            && self.zone_outlines.is_uploaded(&source.tracks)
+                            && this.zone_outlines.is_uploaded(&source.tracks)
                         {
                             let mut outline = traces.clone();
                             outline.tracks = Arc::clone(&source.tracks);
@@ -1033,7 +1107,7 @@ impl NativeGpuRenderer for BoardRenderer {
                             } else {
                                 TraceScope::Layer(layer)
                             };
-                            self.zone_outlines.draw_prepared(context, &outline, scope)?;
+                            this.zone_outlines.draw_prepared(context, &outline, scope)?;
                         }
                     }
                     Category::Trace
@@ -1042,7 +1116,7 @@ impl NativeGpuRenderer for BoardRenderer {
                                 .display
                                 .primitive_visible(layer, LayerPrimitive::Traces) =>
                     {
-                        self.traces
+                        this.traces
                             .draw_prepared(context, &traces, TraceScope::Layer(layer))?;
                     }
                     Category::Pin | Category::Via | Category::Trace => {
@@ -1063,7 +1137,7 @@ impl NativeGpuRenderer for BoardRenderer {
                             continue;
                         }
                         if category == Category::Trace {
-                            self.traces.draw_prepared(
+                            this.traces.draw_prepared(
                                 context,
                                 &traces,
                                 TraceScope::Layer(layer),
@@ -1071,7 +1145,7 @@ impl NativeGpuRenderer for BoardRenderer {
                         }
                         let pin = category != Category::Via;
                         if pads_ready {
-                            self.pads.draw_scoped(
+                            this.pads.draw_scoped(
                                 context,
                                 &traces,
                                 Some(layer),
@@ -1088,15 +1162,15 @@ impl NativeGpuRenderer for BoardRenderer {
                                     pomelo_core::selection::SelectedObject::Pin(_)
                                 ) == pin
                             };
-                            self.custom_pads.draw_filtered(
+                            this.custom_pads.draw_filtered(
                                 context,
                                 &traces,
                                 1.0,
                                 Some(layer),
                                 Some(&visible),
                             )?;
-                            if pass == OverlayPass::Base {
-                                custom_zones += self
+                            if pass == OverlayPass::Base && camera_override.is_none() {
+                                *custom_zones += this
                                     .custom_pads
                                     .telemetry
                                     .visible_zones
@@ -1105,9 +1179,9 @@ impl NativeGpuRenderer for BoardRenderer {
                         }
                         if (!traces.filled || pass != OverlayPass::Base)
                             && let Some(source) = &custom_outline_frame
-                            && self.custom_outlines.is_uploaded(&source.tracks)
+                            && this.custom_outlines.is_uploaded(&source.tracks)
                         {
-                            self.custom_outlines.draw_prepared(
+                            this.custom_outlines.draw_prepared(
                                 context,
                                 &traces.with_source(Arc::clone(&source.tracks)),
                                 TraceScope::Pads(layer, pin),
@@ -1116,9 +1190,9 @@ impl NativeGpuRenderer for BoardRenderer {
                     }
                     Category::Drawing if frame.display.show_drawings => {
                         if let Some(drawing) = &drawing_frame
-                            && self.drawings.is_uploaded(&drawing.tracks)
+                            && this.drawings.is_uploaded(&drawing.tracks)
                         {
-                            self.drawings.draw_prepared(
+                            this.drawings.draw_prepared(
                                 context,
                                 &{
                                     let mut drawing = drawing.clone();
@@ -1128,6 +1202,9 @@ impl NativeGpuRenderer for BoardRenderer {
                                     drawing.brightness = traces.brightness;
                                     drawing.pattern = traces.pattern;
                                     drawing.object_filter = traces.object_filter;
+                                    if let Some(cam) = camera_override {
+                                        drawing.camera = Some(cam);
+                                    }
                                     drawing
                                 },
                                 TraceScope::Layer(layer),
@@ -1136,9 +1213,9 @@ impl NativeGpuRenderer for BoardRenderer {
                     }
                     Category::Text if frame.display.show_texts => {
                         if let Some(glyph) = &glyph_frame
-                            && self.glyphs.is_uploaded(&glyph.tracks)
+                            && this.glyphs.is_uploaded(&glyph.tracks)
                         {
-                            self.glyphs.draw_prepared(
+                            this.glyphs.draw_prepared(
                                 context,
                                 &{
                                     let mut glyph = glyph.clone();
@@ -1148,15 +1225,18 @@ impl NativeGpuRenderer for BoardRenderer {
                                     glyph.brightness = traces.brightness;
                                     glyph.pattern = traces.pattern;
                                     glyph.object_filter = traces.object_filter;
+                                    if let Some(cam) = camera_override {
+                                        glyph.camera = Some(cam);
+                                    }
                                     glyph
                                 },
                                 TraceScope::Layer(layer),
                             )?;
                         }
                         if let Some(text) = &text_frame
-                            && self.texts.is_uploaded(&text.tracks)
+                            && this.texts.is_uploaded(&text.tracks)
                         {
-                            self.texts.draw_prepared(
+                            this.texts.draw_prepared(
                                 context,
                                 &{
                                     let mut text = text.clone();
@@ -1166,6 +1246,9 @@ impl NativeGpuRenderer for BoardRenderer {
                                     text.brightness = traces.brightness;
                                     text.pattern = traces.pattern;
                                     text.object_filter = traces.object_filter;
+                                    if let Some(cam) = camera_override {
+                                        text.camera = Some(cam);
+                                    }
                                     text
                                 },
                                 TraceScope::Layer(layer),
@@ -1175,7 +1258,7 @@ impl NativeGpuRenderer for BoardRenderer {
                     Category::Drill => {
                         if let Some(source) = &frame.drills
                             && (frame.display.show_drills || frame.display.show_backdrills)
-                            && self.drills.has_source(source)
+                            && this.drills.has_source(source)
                         {
                             let mut drill_frame = traces.clone();
                             drill_frame.net_colors = None;
@@ -1183,7 +1266,7 @@ impl NativeGpuRenderer for BoardRenderer {
                             drill_frame.material_override =
                                 Some(traces.material_override.unwrap_or(frame.drill_color));
                             drill_frame.filled = true;
-                            self.drills.draw_scoped(
+                            this.drills.draw_scoped(
                                 context,
                                 &drill_frame,
                                 None,
@@ -1219,7 +1302,7 @@ impl NativeGpuRenderer for BoardRenderer {
                             drill_frame.filled = true;
                             drill_frame.pattern = None;
                             drill_frame.object_filter = Default::default();
-                            self.custom_drills.draw_filtered(
+                            this.custom_drills.draw_filtered(
                                 context,
                                 &drill_frame,
                                 1.0,
@@ -1229,13 +1312,16 @@ impl NativeGpuRenderer for BoardRenderer {
                         }
                         if pass == OverlayPass::Base
                             && let Some(label) = &label_frame
-                            && self.labels.is_uploaded(&label.tracks)
+                            && this.labels.is_uploaded(&label.tracks)
                         {
-                            self.labels.draw_prepared(
+                            this.labels.draw_prepared(
                                 context,
                                 &{
                                     let mut label = label.clone();
                                     label.brightness = traces.brightness;
+                                    if let Some(cam) = camera_override {
+                                        label.camera = Some(cam);
+                                    }
                                     label
                                 },
                                 TraceScope::Labels(layer, Category::Drill, None),
@@ -1247,7 +1333,7 @@ impl NativeGpuRenderer for BoardRenderer {
                 if pass == OverlayPass::Base
                     && matches!(category, Category::Trace | Category::Pin)
                     && let Some(label) = &label_frame
-                    && self.labels.is_uploaded(&label.tracks)
+                    && this.labels.is_uploaded(&label.tracks)
                 {
                     let primitive = if category == Category::Trace {
                         LayerPrimitive::Traces
@@ -1255,11 +1341,14 @@ impl NativeGpuRenderer for BoardRenderer {
                         LayerPrimitive::Pads
                     };
                     if frame.display.primitive_visible(layer, primitive) {
-                        self.labels.draw_prepared(
+                        this.labels.draw_prepared(
                             context,
                             &{
                                 let mut label = label.clone();
                                 label.brightness = traces.brightness;
+                                if let Some(cam) = camera_override {
+                                    label.camera = Some(cam);
+                                }
                                 label
                             },
                             TraceScope::Labels(layer, category, None),
@@ -1270,7 +1359,7 @@ impl NativeGpuRenderer for BoardRenderer {
                     category_us[pass as usize][category as usize] +=
                         started.elapsed().as_micros() as u64;
                     if let Some(before) = command_calls {
-                        let after = self.primary_draw_calls();
+                        let after = this.primary_draw_calls();
                         for index in 0..4 {
                             category_primary_draw_calls[pass as usize][category as usize][index] +=
                                 after[index].saturating_sub(before[index]);
@@ -1278,7 +1367,31 @@ impl NativeGpuRenderer for BoardRenderer {
                     }
                 }
             }
+            Ok(())
+        };
+
+        let mut cache = self.cache.take().unwrap_or_else(|| {
+            super::board_cache::BoardCache::new(Arc::clone(&self.cache_telemetry))
+        });
+        let base_result = cache.draw_base(context, frame, upload_sig, |camera_override| {
+            run_pass(
+                self,
+                OverlayPass::Base,
+                camera_override,
+                &mut zones,
+                &mut custom_zones,
+            )
+        });
+        self.cache = Some(cache);
+        base_result?;
+        for pass in [OverlayPass::Selection, OverlayPass::Hover] {
+            if !frame.traces.has_overlay(pass) {
+                continue;
+            }
+            run_pass(self, pass, None, &mut zones, &mut custom_zones)?;
         }
+        self.cached_zones = zones;
+        self.cached_custom_zones = custom_zones;
         self.copper
             .telemetry
             .visible_zones
@@ -1305,6 +1418,7 @@ impl NativeGpuRenderer for BoardRenderer {
                 "drill_stats":self.drills.statistics(),
                 "label_stats":self.labels.statistics(),
                 "copper_stats":self.copper.telemetry.snapshot(),
+                "cache_stats":self.cache_telemetry.snapshot(),
                 "labels": frame.labels.as_ref().map_or(0, |source|source.instances.len()),
             })
         });
@@ -1325,5 +1439,10 @@ impl NativeGpuRenderer for BoardRenderer {
         self.custom_outlines.clear_if_cached();
         self.drills.reset();
         self.custom_drills.reset();
+        if let Some(cache) = self.cache.as_mut() {
+            cache.reset();
+        }
+        self.cached_zones = 0;
+        self.cached_custom_zones = 0;
     }
 }

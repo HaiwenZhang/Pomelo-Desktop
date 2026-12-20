@@ -355,3 +355,547 @@ fn metal_empty_curve_override_preserves_background_without_missing_buffers() {
     device.finish();
     assert_eq!(sample(&pixels(command, &color), 64, 64), [0, 255, 0, 255]);
 }
+
+fn clear_rgba(command: &CommandBufferRef, target: &TextureRef, rgba: [f64; 4]) {
+    let pass = RenderPassDescriptor::new();
+    let color = pass.color_attachments().object_at(0).unwrap();
+    color.set_texture(Some(target));
+    color.set_load_action(MTLLoadAction::Clear);
+    color.set_store_action(MTLStoreAction::Store);
+    color.set_clear_color(MTLClearColor::new(rgba[0], rgba[1], rgba[2], rgba[3]));
+    command.new_render_command_encoder(pass).end_encoding();
+}
+
+fn make_segment(
+    id: u32,
+    net: u32,
+    a: [f64; 2],
+    b: [f64; 2],
+    width: f64,
+) -> pomelo_core::model::Segment {
+    pomelo_core::model::Segment {
+        id: pomelo_core::model::ObjectId(id),
+        track_id: pomelo_core::model::ObjectId(id),
+        layer: pomelo_core::model::LayerId(1),
+        net: pomelo_core::model::NetId(net),
+        a: pomelo_core::model::Point::new(a[0], a[1]),
+        b: pomelo_core::model::Point::new(b[0], b[1]),
+        width,
+        arc: None,
+        bond_wire: None,
+    }
+}
+
+fn render_trace_frame(frame: &TraceFrame) -> Vec<u8> {
+    use crate::backend::{NativeGpuRenderer, TraceRenderer, TraceTelemetry};
+    use std::sync::Arc;
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let command = queue.new_command_buffer();
+    let color = target(&raw);
+    clear_rgba(command, &color, [0.0, 0.0, 0.0, 1.0]);
+    let paint = gpui::MetalPaintContext {
+        target: gpu_target(1.0),
+        device: &raw,
+        command_buffer: command,
+        color_target: &color,
+        color_format: MTLPixelFormat::RGBA8Unorm,
+    };
+    let context = NativeGpuContext {
+        device: Device::new(&paint),
+        viewport: [SIDE as f32; 2],
+        bounds: paint.target.bounds,
+        content_mask: gpui::ContentMask {
+            bounds: paint.target.clip,
+        },
+    };
+    let mut renderer = TraceRenderer::new(Arc::new(TraceTelemetry::default()));
+    renderer.draw(&context, frame).unwrap();
+    context.device.finish();
+    pixels(command, &color)
+}
+
+fn synthetic_trace_frame(
+    segments: &[pomelo_core::model::Segment],
+    layer_color: [f32; 4],
+    opacity: f32,
+) -> TraceFrame {
+    use pomelo_core::{
+        interaction::Camera,
+        model::{Bounds, LayerId, Point},
+        task::CancellationToken,
+    };
+    use std::sync::Arc;
+    let cancel = CancellationToken::default();
+    let tracks = Arc::new(
+        crate::tracks::PreparedTracks::build(segments, Default::default(), &cancel).unwrap(),
+    );
+    TraceFrame {
+        net_colors: None,
+        pattern: None,
+        object_filter: Default::default(),
+        brightness: 1.0,
+        object_colors: None,
+        pass: OverlayPass::Base,
+        filled: true,
+        hover_selection: None,
+        color_mode: pomelo_core::display::ColorMode::Layer,
+        tracks,
+        bounds: Bounds {
+            min: Point::new(-6.4, -6.4),
+            max: Point::new(6.4, 6.4),
+        },
+        camera: Some(Camera {
+            center: Point::default(),
+            pixels_per_mm: 10.0,
+            flipped: false,
+        }),
+        scale_factor: 1.0,
+        colors: Arc::new(BTreeMap::from([(LayerId(1), layer_color)])),
+        fallback_color: layer_color,
+        material_override: None,
+        opacity,
+        highlighted_objects: None,
+        highlighted_net: None,
+        highlighted_trace: None,
+        highlighted_object: None,
+        hovered_object: None,
+        highlighted_related_objects: None,
+    }
+}
+
+fn near_rgb(actual: [u8; 4], expected: [u8; 3]) -> bool {
+    actual[0].abs_diff(expected[0]) <= 2
+        && actual[1].abs_diff(expected[1]) <= 2
+        && actual[2].abs_diff(expected[2]) <= 2
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_translucent_connected_traces_never_double_darken_and_preserve_1x_aa() {
+    let segments = [
+        make_segment(1, 1, [-4.0, 0.0], [0.0, 0.0], 2.0),
+        make_segment(2, 1, [0.0, 0.0], [4.0, 0.0], 2.0),
+    ];
+    let frame = synthetic_trace_frame(&segments, [1.0, 0.0, 0.0, 1.0], 0.5);
+    let pixels = render_trace_frame(&frame);
+    let left = sample(&pixels, 40, 64);
+    let joint = sample(&pixels, 64, 64);
+    let right = sample(&pixels, 88, 64);
+    assert!(near_rgb(left, [128, 0, 0]), "left body: {left:?}");
+    assert!(near_rgb(right, [128, 0, 0]), "right body: {right:?}");
+    assert!(
+        near_rgb(joint, [128, 0, 0]),
+        "connected round-cap joint must blend once at 50%, never double-darken: {joint:?}"
+    );
+    let aa_strip: Vec<u8> = (48..=80).map(|y| sample(&pixels, 40, y)[0]).collect();
+    assert!(
+        aa_strip
+            .iter()
+            .any(|&v| v > 0 && v < left[0].saturating_sub(5)),
+        "1x analytical SDF anti-aliasing must remain smooth: {aa_strip:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_mixed_net_color_and_default_color_traces_blend_once_at_joint() {
+    use pomelo_core::{
+        appearance::{ColorTarget, RgbColor, net::NetColorKind},
+        display::BoardDisplay,
+        model::NetId,
+    };
+    use std::sync::Arc;
+    let segments = [
+        make_segment(1, 1, [-4.0, 0.0], [0.0, 0.0], 2.0),
+        make_segment(2, 1, [0.0, 0.0], [4.0, 0.0], 2.0),
+        make_segment(3, 2, [0.0, -4.0], [0.0, 4.0], 2.0),
+    ];
+    let mut display = BoardDisplay::default();
+    display.appearance.set_color(
+        ColorTarget::Net(NetId(1), NetColorKind::All),
+        Some(RgbColor([255, 0, 0])),
+    );
+    let mut frame = synthetic_trace_frame(&segments, [0.0, 0.0, 1.0, 1.0], 0.5);
+    frame.net_colors = Some(Arc::new(display));
+    let pixels = render_trace_frame(&frame);
+    let left_red = sample(&pixels, 40, 64);
+    let right_red = sample(&pixels, 88, 64);
+    let top_blue = sample(&pixels, 64, 40);
+    let joint = sample(&pixels, 64, 64);
+    assert!(near_rgb(left_red, [128, 0, 0]), "left red: {left_red:?}");
+    assert!(near_rgb(right_red, [128, 0, 0]), "right red: {right_red:?}");
+    assert!(near_rgb(top_blue, [0, 0, 128]), "top blue: {top_blue:?}");
+    assert!(
+        near_rgb(joint, [128, 0, 0]) || near_rgb(joint, [0, 0, 128]),
+        "mixed net/default joint must blend once at 50%: {joint:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_highlighted_trace_joint_stays_bright_over_following_dimmed_trace() {
+    let segments = [
+        make_segment(1, 1, [-4.0, 0.0], [0.0, 0.0], 2.0),
+        make_segment(2, 2, [0.0, 0.0], [4.0, 0.0], 2.0),
+    ];
+    let mut frame = synthetic_trace_frame(&segments, [0.0, 1.0, 0.0, 1.0], 0.5);
+    frame.highlighted_net = Some((pomelo_core::model::NetId(1), [1.0, 0.0, 0.0, 1.0]));
+    let pixels = render_trace_frame(&frame);
+    let lit_body = sample(&pixels, 40, 64);
+    let joint = sample(&pixels, 64, 64);
+    let dim_body = sample(&pixels, 88, 64);
+    assert!(near_rgb(lit_body, [255, 0, 0]), "lit body: {lit_body:?}");
+    assert!(near_rgb(dim_body, [0, 128, 0]), "dim body: {dim_body:?}");
+    assert!(
+        near_rgb(joint, [255, 0, 0]),
+        "following dimmed round cap must not overwrite highlighted joint: {joint:?}"
+    );
+    let dim_edge: Vec<u8> = (48..=80).map(|y| sample(&pixels, 88, y)[1]).collect();
+    assert!(
+        dim_edge
+            .iter()
+            .any(|&v| v > 0 && v < dim_body[1].saturating_sub(5)),
+        "stencil paint gate must preserve smooth anti-aliased edge pixels: {dim_edge:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_trace_outline_and_hover_union_eliminate_inner_junction_circles() {
+    let segments = [
+        make_segment(1, 1, [-4.0, 0.0], [0.0, 0.0], 2.0),
+        make_segment(2, 1, [0.0, 0.0], [4.0, 0.0], 2.0),
+    ];
+    let mut outline = synthetic_trace_frame(&segments, [1.0, 0.0, 0.0, 1.0], 1.0);
+    outline.filled = false;
+    let pixels = render_trace_frame(&outline);
+    let top_edge = sample(&pixels, 64, 54);
+    let bottom_edge = sample(&pixels, 64, 73);
+    let inner_joint = sample(&pixels, 64, 64);
+    let inner_cap_left = sample(&pixels, 55, 64);
+    let inner_cap_right = sample(&pixels, 73, 64);
+    assert!(
+        top_edge[0] > 180,
+        "top union outline should be lit: {top_edge:?}"
+    );
+    assert!(
+        bottom_edge[0] > 180,
+        "bottom union outline should be lit: {bottom_edge:?}"
+    );
+    assert_eq!(inner_joint, [0, 0, 0, 255], "joint interior must be hollow");
+    assert_eq!(
+        inner_cap_left,
+        [0, 0, 0, 255],
+        "no inner left round-cap circle inside connected outline"
+    );
+    assert_eq!(
+        inner_cap_right,
+        [0, 0, 0, 255],
+        "no inner right round-cap circle inside connected outline"
+    );
+
+    let mut hover = synthetic_trace_frame(&segments, [1.0, 0.0, 0.0, 1.0], 1.0);
+    hover.pass = OverlayPass::Hover;
+    hover.hover_selection = Some((
+        pomelo_core::selection::SelectionTarget::Net(pomelo_core::model::NetId(1)),
+        std::sync::Arc::new(std::collections::BTreeSet::new()),
+    ));
+    let hover_pixels = render_trace_frame(&hover);
+    let hover_edge = sample(&hover_pixels, 64, 54);
+    assert!(
+        hover_edge[1] > 160 && hover_edge[2] > 120,
+        "hover union outline should be mint: {hover_edge:?}"
+    );
+    assert_eq!(
+        sample(&hover_pixels, 64, 64),
+        [0, 0, 0, 255],
+        "hover overlay must have no inner junction circle"
+    );
+    assert_eq!(
+        sample(&hover_pixels, 55, 64),
+        [0, 0, 0, 255],
+        "hover overlay must have no inner cap arc"
+    );
+}
+
+fn synthetic_board_frame(
+    segments: &[pomelo_core::model::Segment],
+    camera: pomelo_core::interaction::Camera,
+    navigating: bool,
+) -> crate::backend::BoardFrame {
+    use pomelo_core::{
+        display::BoardDisplay,
+        model::{LayerId, NetId, ObjectId, Point, Zone, ZoneKind},
+        task::CancellationToken,
+    };
+    use std::sync::Arc;
+    let cancel = CancellationToken::default();
+    let mut trace_frame = synthetic_trace_frame(segments, [1.0, 0.0, 0.0, 1.0], 1.0);
+    trace_frame.camera = Some(camera);
+    let zone = Zone {
+        id: ObjectId(100),
+        layer: LayerId(1),
+        net: NetId(1),
+        kind: ZoneKind::Dynamic,
+        paths: vec![],
+        mesh: pomelo_core::copper::CopperMesh::build(
+            &[vec![
+                Point::new(-5.0, -5.0),
+                Point::new(-2.0, -5.0),
+                Point::new(-2.0, -2.0),
+                Point::new(-5.0, -2.0),
+            ]],
+            &[],
+            &Default::default(),
+            &cancel,
+        )
+        .unwrap(),
+    };
+    let copper = Arc::new(
+        crate::copper::PreparedCopper::build(&[zone], Default::default(), &cancel).unwrap(),
+    );
+    let display = BoardDisplay {
+        global_opacity: 0.5,
+        ..BoardDisplay::default()
+    };
+    crate::backend::BoardFrame {
+        placement_outlines: None,
+        placements: None,
+        curves: None,
+        glyphs: None,
+        labels: None,
+        zone_outlines: None,
+        traces: trace_frame,
+        drawings: None,
+        texts: None,
+        display: Arc::new(display),
+        pads: None,
+        drills: None,
+        drill_color: [0.5, 0.5, 0.5, 1.0],
+        copper,
+        copper_opacity: 0.4,
+        layer_order: Arc::new(vec![LayerId(1)]),
+        navigating,
+    }
+}
+
+fn make_board_renderer() -> crate::backend::BoardRenderer {
+    use crate::backend::{BoardRenderer, CopperTelemetry, TraceTelemetry};
+    use std::sync::Arc;
+    BoardRenderer::new(
+        Arc::new(TraceTelemetry::default()),
+        Arc::new(CopperTelemetry::default()),
+        Arc::new(TraceTelemetry::default()),
+        Arc::new(CopperTelemetry::default()),
+        Arc::new(TraceTelemetry::default()),
+        Arc::new(TraceTelemetry::default()),
+        Arc::new(TraceTelemetry::default()),
+    )
+}
+
+fn draw_board_frame(
+    raw: &DeviceRef,
+    queue: &CommandQueueRef,
+    renderer: &mut crate::backend::BoardRenderer,
+    frame: &crate::backend::BoardFrame,
+) -> Vec<u8> {
+    use crate::backend::NativeGpuRenderer;
+    let command = queue.new_command_buffer();
+    let color = target(raw);
+    clear_rgba(command, &color, [0.0, 0.0, 0.0, 1.0]);
+    let paint = gpui::MetalPaintContext {
+        target: gpu_target(1.0),
+        device: raw,
+        command_buffer: command,
+        color_target: &color,
+        color_format: MTLPixelFormat::RGBA8Unorm,
+    };
+    let context = NativeGpuContext {
+        device: Device::new(&paint),
+        viewport: [SIDE as f32; 2],
+        bounds: paint.target.bounds,
+        content_mask: gpui::ContentMask {
+            bounds: paint.target.clip,
+        },
+    };
+    renderer.draw(&context, frame).unwrap();
+    context.device.finish();
+    pixels(command, &color)
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_board_cache_reuses_base_on_hover_and_selection_without_redraw() {
+    use pomelo_core::{
+        interaction::Camera,
+        model::{NetId, ObjectId, Point},
+        selection::SelectedObject,
+    };
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let segments = [
+        make_segment(1, 1, [-4.0, 0.0], [0.0, 0.0], 2.0),
+        make_segment(2, 1, [0.0, 0.0], [4.0, 0.0], 2.0),
+    ];
+    let camera = Camera {
+        center: Point::default(),
+        pixels_per_mm: 10.0,
+        flipped: false,
+    };
+    let mut renderer = make_board_renderer();
+    let mut frame = synthetic_board_frame(&segments, camera, false);
+    // Warm up progressive uploads (traces -> copper).
+    let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    let base_pixels = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    let full_after_upload = renderer.cache_statistics().full_renders;
+    assert!(full_after_upload >= 1);
+    assert!(
+        near_rgb(sample(&base_pixels, 64, 64), [128, 0, 0]),
+        "base trace joint: {:?}",
+        sample(&base_pixels, 64, 64)
+    );
+
+    // Hovering must reuse the cached base image without re-rendering base layers.
+    frame.traces.hovered_object =
+        Some((SelectedObject::Segment(ObjectId(1)), [0.63, 1.0, 0.85, 0.9]));
+    let hover_pixels = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    assert_eq!(renderer.cache_statistics().full_renders, full_after_upload);
+    assert_eq!(renderer.cache_statistics().base_hits, 1);
+    assert!(
+        sample(&hover_pixels, 40, 54)[1] > 140,
+        "hover outline drawn on top of cached base: {:?}",
+        sample(&hover_pixels, 40, 54)
+    );
+    assert!(
+        near_rgb(sample(&hover_pixels, 88, 64), [128, 0, 0]),
+        "unhovered trace preserved from cached base: {:?}",
+        sample(&hover_pixels, 88, 64)
+    );
+
+    // Selecting a net must also hit the base cache.
+    frame.traces.hovered_object = None;
+    frame.traces.highlighted_net = Some((NetId(1), [1.0, 1.0, 1.0, 0.9]));
+    let select_pixels = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    assert_eq!(renderer.cache_statistics().full_renders, full_after_upload);
+    assert_eq!(renderer.cache_statistics().base_hits, 2);
+    assert!(
+        sample(&select_pixels, 64, 54)[0] > 200
+            && sample(&select_pixels, 64, 54)[1] > 180
+            && sample(&select_pixels, 64, 54)[2] > 180,
+        "selection outline drawn on top of cached base: {:?}",
+        sample(&select_pixels, 64, 54)
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_board_cache_pan_shift_matches_full_render_pixel_for_pixel() {
+    use pomelo_core::{interaction::Camera, model::Point};
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let segments = [
+        make_segment(1, 1, [-5.0, 0.0], [5.0, 0.0], 1.6),
+        make_segment(2, 1, [-3.0, -4.0], [-3.0, 4.0], 1.2),
+        make_segment(3, 1, [3.0, -4.0], [3.0, 4.0], 1.2),
+        make_segment(4, 1, [6.5, -3.0], [6.5, 3.0], 1.2),
+    ];
+    let start_cam = Camera {
+        center: Point::new(0.0, 0.0),
+        pixels_per_mm: 10.0,
+        flipped: false,
+    };
+    let panned_cam = Camera {
+        center: Point::new(1.5, -1.0),
+        pixels_per_mm: 10.0,
+        flipped: false,
+    };
+    let mut cached_renderer = make_board_renderer();
+    let frame1 = synthetic_board_frame(&segments, start_cam, false);
+    let _ = draw_board_frame(&raw, &queue, &mut cached_renderer, &frame1);
+    let _ = draw_board_frame(&raw, &queue, &mut cached_renderer, &frame1);
+    let full_before = cached_renderer.cache_statistics().full_renders;
+
+    let mut frame2 = synthetic_board_frame(&segments, panned_cam, false);
+    frame2.traces.tracks = std::sync::Arc::clone(&frame1.traces.tracks);
+    frame2.copper = std::sync::Arc::clone(&frame1.copper);
+    frame2.display = std::sync::Arc::clone(&frame1.display);
+    let panned_pixels = draw_board_frame(&raw, &queue, &mut cached_renderer, &frame2);
+    assert_eq!(cached_renderer.cache_statistics().pan_reuses, 1);
+    assert_eq!(cached_renderer.cache_statistics().full_renders, full_before);
+
+    let mut fresh_renderer = make_board_renderer();
+    let _ = draw_board_frame(&raw, &queue, &mut fresh_renderer, &frame2);
+    let expected_pixels = draw_board_frame(&raw, &queue, &mut fresh_renderer, &frame2);
+    let mut max_diff = 0u8;
+    for (a, b) in panned_pixels.iter().zip(expected_pixels.iter()) {
+        max_diff = max_diff.max(a.abs_diff(*b));
+    }
+    assert!(
+        max_diff <= 1,
+        "pan-shifted base + exposed L-strips must match full render pixel-for-pixel (max_diff={max_diff})"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter; synthetic pixel readback"]
+fn metal_board_cache_zoom_warps_during_motion_and_settles_exact() {
+    use pomelo_core::{interaction::Camera, model::Point};
+    let raw = metal::Device::system_default().expect("Metal device");
+    let queue = raw.new_command_queue();
+    let segments = [make_segment(1, 1, [-4.0, 0.0], [4.0, 0.0], 2.0)];
+    let fit_cam = Camera {
+        center: Point::new(0.0, 0.0),
+        pixels_per_mm: 10.0,
+        flipped: false,
+    };
+    let zoomed_cam = Camera {
+        center: Point::new(0.0, 0.0),
+        pixels_per_mm: 20.0,
+        flipped: false,
+    };
+    let wide_cam = Camera {
+        center: Point::new(0.0, 0.0),
+        pixels_per_mm: 5.0,
+        flipped: false,
+    };
+    let mut renderer = make_board_renderer();
+    let mut frame = synthetic_board_frame(&segments, fit_cam, false);
+    let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    let _ = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    let full_after_fit = renderer.cache_statistics().full_renders;
+
+    // Active zoom in: warps cached base in 1 draw call.
+    frame.traces.camera = Some(zoomed_cam);
+    frame.navigating = true;
+    let warped_in = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    assert_eq!(renderer.cache_statistics().overview_warps, 1);
+    assert_eq!(renderer.cache_statistics().full_renders, full_after_fit);
+    assert!(
+        near_rgb(sample(&warped_in, 64, 64), [128, 0, 0]),
+        "warped zoom-in preserves trace center: {:?}",
+        sample(&warped_in, 64, 64)
+    );
+
+    // Active zoom out: warps cached base + overview fallback.
+    frame.traces.camera = Some(wide_cam);
+    frame.navigating = true;
+    let warped_out = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    assert_eq!(renderer.cache_statistics().overview_warps, 2);
+    assert_eq!(renderer.cache_statistics().full_renders, full_after_fit);
+    assert!(
+        near_rgb(sample(&warped_out, 64, 64), [128, 0, 0]),
+        "warped zoom-out preserves trace center: {:?}",
+        sample(&warped_out, 64, 64)
+    );
+
+    // Settled zoom in: performs exact vector redraw matching a fresh renderer.
+    frame.traces.camera = Some(zoomed_cam);
+    frame.navigating = false;
+    let settled = draw_board_frame(&raw, &queue, &mut renderer, &frame);
+    assert_eq!(renderer.cache_statistics().full_renders, full_after_fit + 1);
+    let mut fresh = make_board_renderer();
+    let _ = draw_board_frame(&raw, &queue, &mut fresh, &frame);
+    let expected = draw_board_frame(&raw, &queue, &mut fresh, &frame);
+    assert_eq!(settled, expected);
+}

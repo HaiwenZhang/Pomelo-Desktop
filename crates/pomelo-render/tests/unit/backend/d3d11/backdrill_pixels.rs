@@ -115,6 +115,7 @@ fn hardware_backdrill_patterns_match_web_and_follow_cut_layers_without_reupload(
         ),
         copper_opacity: 0.25,
         layer_order: Arc::new((0..4).map(LayerId).collect()),
+        navigating: false,
         glyphs: None,
         labels: None,
         zone_outlines: None,

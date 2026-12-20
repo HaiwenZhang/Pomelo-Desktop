@@ -6,13 +6,21 @@ pub(super) fn source(shader: Shader) -> String {
     if shader == Shader::Probe {
         return with_opacity(include_str!("../shaders/probe.wgsl").to_owned(), shader);
     }
+    if shader == Shader::TraceComposite {
+        return include_str!("../shaders/trace_composite.wgsl").to_owned();
+    }
+    if shader == Shader::BoardBlit {
+        return include_str!("../shaders/board_blit.wgsl").to_owned();
+    }
     let body = match shader {
-        Shader::Trace => include_str!("../shaders/trace.wgsl"),
+        Shader::Trace | Shader::TraceCoverage | Shader::TracePaint => {
+            include_str!("../shaders/trace.wgsl")
+        }
         Shader::Pad => include_str!("../shaders/pad.wgsl"),
         Shader::Text => include_str!("../shaders/text.wgsl"),
         Shader::Label => include_str!("../shaders/label.wgsl"),
-        Shader::Probe => unreachable!(),
         Shader::Copper => include_str!("../shaders/copper.wgsl"),
+        Shader::Probe | Shader::TraceComposite | Shader::BoardBlit => unreachable!(),
     };
     with_opacity(
         format!(
@@ -33,6 +41,14 @@ pub(super) fn source(shader: Shader) -> String {
 fn with_opacity(mut source: String, shader: Shader) -> String {
     if shader == Shader::Probe {
         source.push_str("\n@fragment fn fragment_main(i: Out) -> @location(0) vec4f {let result=fragment_color(i);return vec4f(result.rgb*u.inherited.y,result.a*u.inherited.x); }\n");
+        return source;
+    }
+    if shader == Shader::TraceCoverage {
+        source.push_str("\n@fragment fn fragment_main(i: Out) -> @location(0) vec4f { if i.tint.a <= 0.0001 { discard; } let alpha = trace_sdf(i).x; if alpha < 0.001 { discard; } return vec4f(alpha, alpha, alpha, alpha); }\n");
+        return source;
+    }
+    if shader == Shader::TracePaint {
+        source.push_str("\n@fragment fn fragment_main(i: Out) -> @location(0) vec4f { if i.tint.a <= 0.0001 { discard; } if (u.batch.w & 64u) != 0u && i.priority == 0u { discard; } let alpha = trace_sdf(i).x; let threshold = select(0.001, 0.5, (u.batch.w & 32u) != 0u); if alpha < threshold { discard; } return i.tint; }\n");
         return source;
     }
 
@@ -71,6 +87,7 @@ mod binding {
     pub const GEOMETRY: u32 = 1;
     pub const TEXTURE: u32 = 2;
     pub const SAMPLER: u32 = 3;
+    pub const TEXTURE_SECONDARY: u32 = 4;
 }
 
 /// Metal Shading Language for one variant. Slots match the Metal driver:
@@ -100,6 +117,13 @@ pub(super) fn msl(shader: Shader) -> anyhow::Result<String> {
                 resource(binding::SAMPLER),
                 msl::BindTarget {
                     sampler: Some(msl::BindSamplerTarget::Resource(0)),
+                    ..Default::default()
+                },
+            ),
+            (
+                resource(binding::TEXTURE_SECONDARY),
+                msl::BindTarget {
+                    texture: Some(1),
                     ..Default::default()
                 },
             ),
@@ -153,6 +177,7 @@ pub(super) fn hlsl(shader: Shader) -> anyhow::Result<HlslSource> {
             (resource(binding::FRAME), register(0)),
             (resource(binding::GEOMETRY), register(0)),
             (resource(binding::TEXTURE), register(2)),
+            (resource(binding::TEXTURE_SECONDARY), register(3)),
             // Sampler registers index naga's heap table; `bind_d3d11_samplers` rewrites it.
             (resource(binding::SAMPLER), register(0)),
         ]

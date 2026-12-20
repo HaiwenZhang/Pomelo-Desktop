@@ -2,6 +2,8 @@
 #[cfg(feature = "native-gpu")]
 mod board;
 #[cfg(feature = "native-gpu")]
+mod board_cache;
+#[cfg(feature = "native-gpu")]
 mod copper_renderer;
 #[cfg(feature = "native-gpu")]
 mod instances;
@@ -12,6 +14,8 @@ pub use board::{
     ObjectColors, OverlayPass, TraceFrame, TraceRenderer, TraceSelection, TraceStatistics,
     TraceTelemetry,
 };
+#[cfg(feature = "native-gpu")]
+pub use board_cache::{BoardCacheStatistics, BoardCacheTelemetry};
 #[cfg(feature = "native-gpu")]
 pub use copper_renderer::{
     BoardFrame, BoardRenderer, CopperRenderer, CopperStatistics, CopperTelemetry,
@@ -102,6 +106,10 @@ pub mod native;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Shader {
     Trace,
+    TraceCoverage,
+    TracePaint,
+    TraceComposite,
+    BoardBlit,
     Pad,
     Text,
     Label,

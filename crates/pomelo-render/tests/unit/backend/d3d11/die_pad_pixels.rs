@@ -163,6 +163,7 @@ fn hardware_die_pads_follow_etch_visibility_and_priority_without_reupload() {
             display: Arc::new(BoardDisplay::default()),
             copper_opacity: 0.25,
             layer_order: Arc::new(vec![LayerId(1), LayerId::BOND_TOP]),
+            navigating: false,
             glyphs: None,
             labels: None,
             zone_outlines: None,
