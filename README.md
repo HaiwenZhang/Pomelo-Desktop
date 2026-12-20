@@ -84,7 +84,7 @@ Download the package for your platform from [Releases](https://github.com/Haiwen
 | Platform | Package |
 | --- | --- |
 | Windows 10/11 (x64, ARM64) | `.exe` installer |
-| macOS 14+ (Apple silicon, Intel) | `.dmg` or `.app.zip` |
+| macOS 14+ (Apple silicon, Intel) | `.dmg` |
 | Ubuntu 24.04+ (amd64, arm64) | `.deb` or `.tar.gz` |
 
 macOS builds are ad-hoc signed: on first launch, right-click the app and choose **Open**.
@@ -148,7 +148,7 @@ cargo test --workspace --locked
 | Platform | Package | Command |
 | --- | --- | --- |
 | Windows x64 / ARM64 | `.exe` | `scripts\build-windows.bat` (`--arch arm64`) |
-| macOS arm64 / x64 | `.dmg`, `.app.zip` | `scripts/build-macos.sh` |
+| macOS arm64 / x64 | `.dmg` | `scripts/build-macos.sh` |
 | Ubuntu 24.04+ amd64 / arm64 | `.deb`, `.tar.gz` | `scripts/build-ubuntu.sh` |
 
 macOS packaging needs ImageMagick, Windows needs Inno Setup 6, Ubuntu needs `dpkg-dev` and `desktop-file-utils`. Output goes to `dist`. The scripts accept `--offline`, `--toolchain NAME`, `--output-dir PATH` and `--binary PATH`. macOS builds default to ad-hoc signing (`MACOS_SIGNING_IDENTITY` selects a keychain identity) with a macOS 14.0 minimum. Ubuntu releases are built on 24.04 to keep its ABI baseline.

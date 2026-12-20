@@ -72,9 +72,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             arch: x64
     runs-on: ${{ matrix.runner }}
     steps:
@@ -87,20 +87,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p pomelo-core -p pomelo-import --locked
       - run: cargo test -p pomelo-render --features native-gpu --lib --locked
-      - name: Build macOS app, ZIP and DMG
+      - name: Build macOS app and DMG
         run: scripts/build-macos.sh
       - name: Verify packaged app
         run: |
           mkdir -p "$RUNNER_TEMP/pomelo-verify"
-          ditto -x -k dist/*.app.zip "$RUNNER_TEMP/pomelo-verify"
+          hdiutil attach dist/*.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/pomelo-verify"
+          trap 'hdiutil detach "$RUNNER_TEMP/pomelo-verify"' EXIT
           codesign --verify --deep --strict "$RUNNER_TEMP/pomelo-verify/Pomelo.app"
           test "$("$RUNNER_TEMP/pomelo-verify/Pomelo.app/Contents/MacOS/pomelo" --version)" = "Pomelo $RELEASE_VERSION"
       - uses: actions/upload-artifact@v7
         with:
           name: release-macos-${{ matrix.arch }}
-          path: |
-            dist/*.dmg
-            dist/*.app.zip
+          path: dist/*.dmg
           if-no-files-found: error
           compression-level: 0
 
