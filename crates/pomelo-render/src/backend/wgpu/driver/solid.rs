@@ -30,11 +30,11 @@ impl Device<'_> {
             BufferKind::Material => self.buffer_limit(false),
             _ => self.buffer_limit(true),
         };
+        let aligned = data.len().next_multiple_of(4);
         ensure!(
-            !data.is_empty() && data.len() <= limit,
+            !data.is_empty() && aligned <= limit,
             "SOLID_GPU_BUFFER_LIMIT"
         );
-        let aligned = data.len().next_multiple_of(4);
         let raw = self.raw.create_buffer(&BufferDescriptor {
             label: Some("Solid geometry"),
             size: aligned as u64,
@@ -47,8 +47,9 @@ impl Device<'_> {
         });
         {
             let mut mapped = raw.slice(..).get_mapped_range_mut()?;
-            mapped[..data.len()].copy_from_slice(data);
-            mapped[data.len()..].fill(0);
+            let dst: &mut [u8] = &mut mapped;
+            dst[..data.len()].copy_from_slice(data);
+            dst[data.len()..].fill(0);
         }
         raw.unmap();
         Ok(Buffer {
