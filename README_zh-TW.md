@@ -84,7 +84,7 @@ Pomelo 直接在你的電腦上開啟檔案，並以 GPU 繪製。
 | 平台 | 套件 |
 | --- | --- |
 | Windows 10/11（x64、ARM64） | `.exe` 安裝程式 |
-| macOS 14+（Apple 晶片、Intel） | `.dmg` 或 `.app.zip` |
+| macOS 14+（Apple 晶片、Intel） | `.dmg` |
 | Ubuntu 24.04+（amd64、arm64） | `.deb` 或 `.tar.gz` |
 
 macOS 版本為 ad-hoc 簽署：第一次開啟時請以右鍵點選應用程式，選擇「打開」。
@@ -148,7 +148,7 @@ cargo test --workspace --locked
 | 平台 | 套件 | 命令 |
 | --- | --- | --- |
 | Windows x64 / ARM64 | `.exe` | `scripts\build-windows.bat`（`--arch arm64`） |
-| macOS arm64 / x64 | `.dmg`、`.app.zip` | `scripts/build-macos.sh` |
+| macOS arm64 / x64 | `.dmg` | `scripts/build-macos.sh` |
 | Ubuntu 24.04+ amd64 / arm64 | `.deb`、`.tar.gz` | `scripts/build-ubuntu.sh` |
 
 macOS 打包需要 ImageMagick，Windows 需要 Inno Setup 6，Ubuntu 需要 `dpkg-dev` 與 `desktop-file-utils`。產物輸出到 `dist`。腳本支援 `--offline`、`--toolchain NAME`、`--output-dir PATH` 與 `--binary PATH`。macOS 預設 ad-hoc 簽署（`MACOS_SIGNING_IDENTITY` 指定鑰匙圈中的簽署身分），最低支援 macOS 14.0。Ubuntu 發佈版在 24.04 上建置以維持其 ABI 基準。

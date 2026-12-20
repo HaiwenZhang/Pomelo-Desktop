@@ -84,7 +84,7 @@ Pomelo는 파일을 내 컴퓨터에서 바로 열고 GPU로 그립니다.
 | 플랫폼 | 패키지 |
 | --- | --- |
 | Windows 10/11 (x64, ARM64) | `.exe` 설치 프로그램 |
-| macOS 14+ (Apple 실리콘, Intel) | `.dmg` 또는 `.app.zip` |
+| macOS 14+ (Apple 실리콘, Intel) | `.dmg` |
 | Ubuntu 24.04+ (amd64, arm64) | `.deb` 또는 `.tar.gz` |
 
 macOS 빌드는 ad-hoc 서명되어 있습니다. 처음 실행할 때 앱을 오른쪽 클릭하고 **열기**를 선택하세요.
@@ -148,7 +148,7 @@ cargo test --workspace --locked
 | 플랫폼 | 패키지 | 명령 |
 | --- | --- | --- |
 | Windows x64 / ARM64 | `.exe` | `scripts\build-windows.bat`(`--arch arm64`) |
-| macOS arm64 / x64 | `.dmg`, `.app.zip` | `scripts/build-macos.sh` |
+| macOS arm64 / x64 | `.dmg` | `scripts/build-macos.sh` |
 | Ubuntu 24.04+ amd64 / arm64 | `.deb`, `.tar.gz` | `scripts/build-ubuntu.sh` |
 
 macOS 패키징에는 ImageMagick, Windows에는 Inno Setup 6, Ubuntu에는 `dpkg-dev`와 `desktop-file-utils`가 필요합니다. 결과물은 `dist`에 생성됩니다. 스크립트는 `--offline`, `--toolchain NAME`, `--output-dir PATH`, `--binary PATH`를 받습니다. macOS는 기본적으로 ad-hoc 서명(`MACOS_SIGNING_IDENTITY`로 키체인 서명 ID 선택)이며 최소 버전은 macOS 14.0입니다. Ubuntu 릴리스는 ABI 기준을 유지하기 위해 24.04에서 빌드합니다.

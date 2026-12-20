@@ -4,7 +4,7 @@ source "$(cd "$(dirname "$0")" && pwd)/packaging-common.sh"
 
 usage() {
     echo 'Usage: scripts/build-macos.sh [--target TARGET] [--toolchain NAME] [--offline] [--output-dir PATH] [--binary PATH]'
-    echo 'Builds a signed Pomelo.app, app ZIP, and drag-to-install DMG. Requires ImageMagick.'
+    echo 'Builds a signed Pomelo.app and drag-to-install DMG. Requires ImageMagick.'
     echo 'MACOS_SIGNING_IDENTITY defaults to ad-hoc signing; notarization is not performed.'
 }
 packaging_init
@@ -78,6 +78,5 @@ fi
 codesign --verify --deep --strict "$APP"
 ln -s /Applications "$STAGING/image/Applications"
 NAME="Pomelo-$VERSION-macos-$ARCH"
-ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUTPUT_DIR/$NAME.app.zip"
 hdiutil create -ov -volname "Pomelo $VERSION" -srcfolder "$STAGING/image" -fs HFS+ -format UDZO "$OUTPUT_DIR/$NAME.dmg"
-printf 'Packages:\n%s\n%s\n' "$OUTPUT_DIR/$NAME.app.zip" "$OUTPUT_DIR/$NAME.dmg"
+printf 'Package:\n%s\n' "$OUTPUT_DIR/$NAME.dmg"

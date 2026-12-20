@@ -84,7 +84,7 @@ Pomelo はファイルを手元のコンピューターで直接開き、GPU で
 | プラットフォーム | パッケージ |
 | --- | --- |
 | Windows 10/11（x64・ARM64） | `.exe` インストーラー |
-| macOS 14+（Apple シリコン・Intel） | `.dmg` または `.app.zip` |
+| macOS 14+（Apple シリコン・Intel） | `.dmg` |
 | Ubuntu 24.04+（amd64・arm64） | `.deb` または `.tar.gz` |
 
 macOS 版は ad-hoc 署名です。初回はアプリを右クリックして「開く」を選んでください。
@@ -148,7 +148,7 @@ cargo test --workspace --locked
 | プラットフォーム | パッケージ | コマンド |
 | --- | --- | --- |
 | Windows x64 / ARM64 | `.exe` | `scripts\build-windows.bat`（`--arch arm64`） |
-| macOS arm64 / x64 | `.dmg`、`.app.zip` | `scripts/build-macos.sh` |
+| macOS arm64 / x64 | `.dmg` | `scripts/build-macos.sh` |
 | Ubuntu 24.04+ amd64 / arm64 | `.deb`、`.tar.gz` | `scripts/build-ubuntu.sh` |
 
 macOS のパッケージ作成には ImageMagick、Windows には Inno Setup 6、Ubuntu には `dpkg-dev` と `desktop-file-utils` が必要です。出力先は `dist` です。スクリプトは `--offline`・`--toolchain NAME`・`--output-dir PATH`・`--binary PATH` を受け付けます。macOS は既定で ad-hoc 署名（`MACOS_SIGNING_IDENTITY` でキーチェーンの署名 ID を指定）、最小バージョンは macOS 14.0 です。Ubuntu 版は ABI の基準を保つため 24.04 でビルドします。
