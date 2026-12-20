@@ -15,9 +15,9 @@ struct Materials { colors: array<vec4f> }
 @group(0) @binding(5) var accumulation: texture_2d<f32>;
 @group(0) @binding(6) var revealage: texture_2d<f32>;
 struct Vertex {
-    @location(0) position: vec4f,
+    @location(0) position: vec3f,
     @location(1) normal: vec4f,
-    @location(2) owner: vec4u,
+    @location(2) owner: u32,
     @location(3) transform: vec4f,
     @location(4) instance_owner: vec4u,
 }
@@ -59,7 +59,7 @@ fn transform(v: Vertex) -> Surface {
     // Derivatives are translation invariant. Removing the instance translation
     // makes xy radial for circular prototypes and fits the mode in the spare w.
     o.lighting_position = vec4f(local,f32(v.instance_owner.w));
-    o.owner = select(v.owner.x,v.instance_owner.x,v.instance_owner.x != 0u);
+    o.owner = select(v.owner,v.instance_owner.x,v.instance_owner.x != 0u);
     let sn = vec2f(c*v.normal.x-s*v.normal.y,s*v.normal.x+c*v.normal.y);
     o.smooth_normal = vec4f(sn,v.normal.z,v.normal.w);
     return o;

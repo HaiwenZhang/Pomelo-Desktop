@@ -111,9 +111,9 @@ impl SolidDriver {
             mut uniforms,
         ) = (None, None, None, None, None, None, None);
         let attributes = [
-            (0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0),
-            (1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16),
-            (2, DXGI_FORMAT_R32G32B32A32_UINT, 0, 32),
+            (0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0),
+            (1, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 16),
+            (2, DXGI_FORMAT_R32_UINT, 0, 12),
             (3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0),
             (4, DXGI_FORMAT_R32G32B32A32_UINT, 1, 16),
         ]
@@ -384,7 +384,7 @@ impl SolidDriver {
                     continue;
                 };
                 let buffers = [Some(mesh.vertices.raw.clone()), Some(instances.raw.clone())];
-                let strides = [48u32, 32];
+                let strides = [24u32, 32];
                 let offsets = [0u32; 2];
                 // SAFETY: mesh/page sizes are checked during upload, layouts match Vertex3d/Instance3d.
                 unsafe {
@@ -395,7 +395,7 @@ impl SolidDriver {
                         Some(strides.as_ptr()),
                         Some(offsets.as_ptr()),
                     );
-                    ctx.IASetIndexBuffer(&mesh.indices.raw, DXGI_FORMAT_R32_UINT, 0);
+                    ctx.IASetIndexBuffer(&mesh.indices.raw, DXGI_FORMAT_R16_UINT, 0);
                     let indices = if edges {
                         draw.scene.meshes[page.mesh].edges.clone()
                     } else {

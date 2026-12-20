@@ -843,7 +843,7 @@ fn parallel_preparation_preserves_geometry_ownership_and_empty_layer_warnings() 
             assert!(instance.owner[0] as usize <= parallel.sources.len());
         }
         for vertex in &mesh.vertices {
-            assert!(vertex.owner[0] as usize <= parallel.sources.len());
+            assert!(vertex.owner as usize <= parallel.sources.len());
         }
         for &id in &page.sources {
             let source = &parallel.sources[id as usize - 1];
@@ -1168,7 +1168,7 @@ fn top_face_area_2d(board: &PreparedBoard3d) -> f64 {
             } else {
                 0.0
             };
-            let world_xy = |v: [f32; 4]| {
+            let world_xy = |v: [f32; 3]| {
                 let mut x = f64::from(v[0]);
                 if ext != 0.0 {
                     x += x.signum() * ext;
@@ -1595,7 +1595,7 @@ fn small_radius_arcs_enforce_angular_subdivision_and_encode_smooth_wall_normals(
     for part in &fine.parts[arc_source.parts.clone()] {
         let mesh = &fine.meshes[part.mesh];
         for &idx in &mesh.indices[part.indices.start as usize..part.indices.end as usize] {
-            let n = mesh.vertices[idx as usize].normal;
+            let n = mesh.vertices[idx as usize].unpack_normal();
             if n[3] > 0.99 {
                 let len = n[0].hypot(n[1]);
                 assert!(

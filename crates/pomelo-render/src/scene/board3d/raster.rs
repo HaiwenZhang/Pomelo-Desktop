@@ -201,7 +201,7 @@ pub fn rasterize(
             if instance.owner[0] != 0 {
                 instance.owner[0]
             } else {
-                vertex.owner[0]
+                vertex.owner
             },
         )
     };

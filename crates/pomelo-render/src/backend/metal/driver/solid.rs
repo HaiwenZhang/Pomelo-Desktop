@@ -90,7 +90,7 @@ impl SolidPipeline {
             .flat_map(|m| {
                 [
                     m.vertices.len() * size_of::<Vertex3d>(),
-                    m.indices.len() * 4,
+                    m.indices.len() * size_of::<u16>(),
                 ]
             })
             .chain(
@@ -110,9 +110,9 @@ impl SolidPipeline {
             .map_err(|e| anyhow::anyhow!(e))?;
         let descriptor = VertexDescriptor::new();
         for (location, format, offset, buffer) in [
-            (0, MTLVertexFormat::Float4, 0, 1),
-            (1, MTLVertexFormat::Float4, 16, 1),
-            (2, MTLVertexFormat::UInt4, 32, 1),
+            (0, MTLVertexFormat::Float3, 0, 1),
+            (1, MTLVertexFormat::Short4Normalized, 16, 1),
+            (2, MTLVertexFormat::UInt, 12, 1),
             (3, MTLVertexFormat::Float4, 0, 2),
             (4, MTLVertexFormat::UInt4, 16, 2),
         ] {
@@ -224,10 +224,9 @@ impl SolidPipeline {
             upload_plan: vec![],
             planned_meshes: vec![false; scene.meshes.len()],
             cache: GeometryCache::new(
-                scene
-                    .meshes
-                    .iter()
-                    .map(|m| m.vertices.len() * size_of::<Vertex3d>() + m.indices.len() * 4),
+                scene.meshes.iter().map(|m| {
+                    m.vertices.len() * size_of::<Vertex3d>() + m.indices.len() * size_of::<u16>()
+                }),
                 scene
                     .pages
                     .iter()
@@ -304,7 +303,7 @@ impl SolidPipeline {
             let mesh = &scene.meshes[page.mesh];
             let mesh_bytes = if self.meshes[page.mesh].is_none() && !self.planned_meshes[page.mesh]
             {
-                mesh.vertices.len() * size_of::<Vertex3d>() + mesh.indices.len() * 4
+                mesh.vertices.len() * size_of::<Vertex3d>() + mesh.indices.len() * size_of::<u16>()
             } else {
                 0
             };
@@ -568,9 +567,9 @@ impl SolidPipeline {
                         MTLPrimitiveType::Triangle
                     },
                     u64::from(indices.end - indices.start),
-                    MTLIndexType::UInt32,
+                    MTLIndexType::UInt16,
                     &mesh.indices.raw,
-                    u64::from(indices.start) * 4,
+                    u64::from(indices.start) * 2,
                     b.instances.len() as u64,
                     0,
                     0,

@@ -56,6 +56,22 @@ pub(super) fn feature_edges(
     triangles: &[u32],
     generators: bool,
 ) -> Vec<u32> {
+    feature_edges_impl(vertices, triangles, generators)
+}
+
+pub(super) fn feature_edges_u16(
+    vertices: &[Vertex3d],
+    triangles: &[u16],
+    generators: bool,
+) -> Vec<u16> {
+    let as_u32: Vec<u32> = triangles.iter().map(|&i| u32::from(i)).collect();
+    feature_edges_impl(vertices, &as_u32, generators)
+        .into_iter()
+        .map(|i| i as u16)
+        .collect()
+}
+
+fn feature_edges_impl(vertices: &[Vertex3d], triangles: &[u32], generators: bool) -> Vec<u32> {
     enum EdgeFaces {
         One([f32; 3]),
         Two([f32; 3], [f32; 3]),
@@ -115,9 +131,9 @@ mod tests {
 
     fn vertex(x: f32, y: f32, z: f32) -> Vertex3d {
         Vertex3d {
-            position: [x, y, z, 1.0],
-            normal: [0.0; 4],
-            owner: [1, 0, 0, 0],
+            position: [x, y, z],
+            owner: 1,
+            normal: [0; 4],
         }
     }
 

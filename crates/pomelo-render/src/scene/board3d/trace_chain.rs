@@ -6,7 +6,7 @@
 //! the miter point, internal seam walls and seam edge lines are omitted, and every original
 //! segment retains its own `Source3d` identity for per-segment picking and highlighting.
 
-use super::{Identity, Mesh3d, Vertex3d};
+use super::{Identity, UnpagedMesh, Vertex3d};
 use pomelo_core::{
     geometry3d::Bounds3,
     interaction::selection::{MemberLayers, SelectedObject},
@@ -322,7 +322,7 @@ fn compute_joint(prev: OrientedSeg, next: OrientedSeg, radius: f64) -> Option<Jo
 pub(super) struct ChainedSegmentMesh {
     pub meta: Identity,
     pub bounds: Bounds3,
-    pub mesh: Mesh3d,
+    pub mesh: UnpagedMesh,
     pub edge_lines: Vec<u32>,
     pub layer: LayerId,
 }
@@ -726,12 +726,7 @@ fn extrude_straight_segment(
             smooth_round: false,
         },
         bounds,
-        mesh: Mesh3d {
-            vertices,
-            indices,
-            round_lods: Vec::new(),
-            edges: 0..0,
-        },
+        mesh: UnpagedMesh { vertices, indices },
         edge_lines,
         layer,
     })
@@ -959,18 +954,18 @@ fn extrude_arc_segment(
             return None;
         }
         vertices.push(Vertex3d {
-            position: [x, y, z1 as f32, 1.0],
-            normal,
-            owner: [0; 4],
+            position: [x, y, z1 as f32],
+            owner: 0,
+            normal: Vertex3d::pack_normal(normal),
         });
     }
     for (&p, &normal) in pts_2d.iter().zip(&normals_2d) {
         let x = (p.x - origin.x) as f32;
         let y = (p.y - origin.y) as f32;
         vertices.push(Vertex3d {
-            position: [x, y, z0 as f32, 1.0],
-            normal,
-            owner: [0; 4],
+            position: [x, y, z0 as f32],
+            owner: 0,
+            normal: Vertex3d::pack_normal(normal),
         });
     }
 
@@ -1061,12 +1056,7 @@ fn extrude_arc_segment(
             min: [min_x, min_y, z0],
             max: [max_x, max_y, z1],
         },
-        mesh: Mesh3d {
-            vertices,
-            indices,
-            round_lods: Vec::new(),
-            edges: 0..0,
-        },
+        mesh: UnpagedMesh { vertices, indices },
         edge_lines,
         layer,
     })
@@ -1098,18 +1088,18 @@ fn build_ring_vertices(
             return None;
         }
         vertices.push(Vertex3d {
-            position: [x, y, z1 as f32, 1.0],
-            normal: pv.smooth_normal,
-            owner: [0; 4],
+            position: [x, y, z1 as f32],
+            owner: 0,
+            normal: Vertex3d::pack_normal(pv.smooth_normal),
         });
     }
     for pv in ring {
         let x = (pv.point.x - origin.x) as f32;
         let y = (pv.point.y - origin.y) as f32;
         vertices.push(Vertex3d {
-            position: [x, y, z0 as f32, 1.0],
-            normal: pv.smooth_normal,
-            owner: [0; 4],
+            position: [x, y, z0 as f32],
+            owner: 0,
+            normal: Vertex3d::pack_normal(pv.smooth_normal),
         });
     }
     Some((

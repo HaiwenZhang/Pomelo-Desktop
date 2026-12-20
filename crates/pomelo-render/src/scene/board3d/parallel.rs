@@ -332,8 +332,8 @@ impl PreparedBoard3d {
             let part_base = parts.len();
             for mesh in &mut scene.meshes {
                 for v in &mut mesh.vertices {
-                    if v.owner[0] != 0 {
-                        v.owner[0] += source_base;
+                    if v.owner != 0 {
+                        v.owner += source_base;
                     }
                 }
             }

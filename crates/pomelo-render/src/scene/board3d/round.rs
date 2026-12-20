@@ -7,13 +7,13 @@ impl Mesh3d {
         cancel: &CancellationToken,
     ) -> Result<(), SolidPrepareError> {
         let fail = || Builder::error(SolidError::Allocation);
-        let base_bytes =
-            self.vertices.capacity() * size_of::<Vertex3d>() + self.indices.capacity() * 4;
+        let base_bytes = self.vertices.capacity() * size_of::<Vertex3d>()
+            + self.indices.capacity() * size_of::<u16>();
         let scratch = self
             .vertices
             .len()
             .saturating_mul(64)
-            .saturating_add(12 * 128 * 4 + 4 * size_of::<RoundLod3d>());
+            .saturating_add(12 * 128 * size_of::<u16>() + 4 * size_of::<RoundLod3d>());
         if base_bytes.saturating_add(scratch) > budget {
             return Ok(());
         }
@@ -48,7 +48,7 @@ impl Mesh3d {
             let r = x.hypot(y);
             radius = radius.max(r);
             inner = inner.min(r);
-            let entry = (y.atan2(x), i as u32);
+            let entry = (y.atan2(x), i as u16);
             if v.position[2] == max_z {
                 top.push(entry);
             } else if v.position[2] == min_z {

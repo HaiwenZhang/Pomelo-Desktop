@@ -34,9 +34,10 @@ impl Device<'_> {
             !data.is_empty() && data.len() <= limit,
             "SOLID_GPU_BUFFER_LIMIT"
         );
+        let aligned = data.len().next_multiple_of(4);
         let raw = self.raw.create_buffer(&BufferDescriptor {
             label: Some("Solid geometry"),
-            size: data.len() as u64,
+            size: aligned as u64,
             usage: match kind {
                 BufferKind::Vertex => BufferUsages::VERTEX,
                 BufferKind::Index => BufferUsages::INDEX,
@@ -44,7 +45,11 @@ impl Device<'_> {
             },
             mapped_at_creation: true,
         });
-        raw.slice(..).get_mapped_range_mut()?.copy_from_slice(data);
+        {
+            let mut mapped = raw.slice(..).get_mapped_range_mut()?;
+            mapped[..data.len()].copy_from_slice(data);
+            mapped[data.len()..].fill(0);
+        }
         raw.unmap();
         Ok(Buffer {
             raw,
@@ -111,18 +116,18 @@ impl SolidDriver {
         });
         let vertices = [
             VertexAttribute {
-                format: VertexFormat::Float32x4,
+                format: VertexFormat::Float32x3,
                 offset: 0,
                 shader_location: 0,
             },
             VertexAttribute {
-                format: VertexFormat::Float32x4,
+                format: VertexFormat::Snorm16x4,
                 offset: 16,
                 shader_location: 1,
             },
             VertexAttribute {
-                format: VertexFormat::Uint32x4,
-                offset: 32,
+                format: VertexFormat::Uint32,
+                offset: 12,
                 shader_location: 2,
             },
         ];
@@ -140,7 +145,7 @@ impl SolidDriver {
         ];
         let buffers = [
             Some(VertexBufferLayout {
-                array_stride: 48,
+                array_stride: 24,
                 step_mode: VertexStepMode::Vertex,
                 attributes: &vertices,
             }),
@@ -449,7 +454,7 @@ impl SolidDriver {
                 };
                 pass.set_vertex_buffer(0, mesh.vertices.raw.slice(..));
                 pass.set_vertex_buffer(1, instances.raw.slice(..));
-                pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint32);
+                pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint16);
                 pass.draw_indexed(
                     draw.scene.meshes[page.mesh].draw_indices(draw.uniforms.parameters[3]),
                     0,
@@ -472,7 +477,7 @@ impl SolidDriver {
                     };
                     pass.set_vertex_buffer(0, mesh.vertices.raw.slice(..));
                     pass.set_vertex_buffer(1, instances.raw.slice(..));
-                    pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint32);
+                    pass.set_index_buffer(mesh.indices.raw.slice(..), IndexFormat::Uint16);
                     pass.draw_indexed(
                         draw.scene.meshes[page.mesh].edges.clone(),
                         0,

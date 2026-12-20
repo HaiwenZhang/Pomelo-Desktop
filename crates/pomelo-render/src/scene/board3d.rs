@@ -52,9 +52,22 @@ impl Default for PreviewStackup {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex3d {
-    pub position: [f32; 4],
-    pub normal: [f32; 4],
-    pub owner: [u32; 4],
+    pub position: [f32; 3],
+    pub owner: u32,
+    /// Normalized signed 16-bit normal (`snorm16x4`); `w == i16::MAX` marks smooth curved walls.
+    pub normal: [i16; 4],
+}
+impl Vertex3d {
+    #[inline]
+    pub fn pack_normal(normal: [f32; 4]) -> [i16; 4] {
+        normal.map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+    }
+
+    #[inline]
+    pub fn unpack_normal(self) -> [f32; 4] {
+        self.normal
+            .map(|v| (f32::from(v) / 32767.0).clamp(-1.0, 1.0))
+    }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -64,15 +77,21 @@ pub struct Instance3d {
     /// [source ID, capsule flag, f32 end-extension bits, circular-side shading flag]. Zero ID uses vertex ownership.
     pub owner: [u32; 4],
 }
-const _: () = assert!(size_of::<Vertex3d>() == 48 && size_of::<Instance3d>() == 32);
+const _: () = assert!(size_of::<Vertex3d>() == 24 && size_of::<Instance3d>() == 32);
 
-pub const PAGE_VERTICES: usize = 65_536;
+/// Keep vertex indices strictly below `u16::MAX` (0xFFFF primitive restart sentinel).
+pub const PAGE_VERTICES: usize = 65_535;
 pub const PAGE_INDICES: usize = 393_216;
 pub const PAGE_INSTANCES: usize = 4_096;
 
+pub(super) struct UnpagedMesh {
+    pub(super) vertices: Vec<Vertex3d>,
+    pub(super) indices: Vec<u32>,
+}
+
 pub struct Mesh3d {
     pub vertices: Vec<Vertex3d>,
-    pub indices: Vec<u32>,
+    pub indices: Vec<u16>,
     /// Optional screen-error-bounded index ranges, sharing the full-resolution vertices.
     pub round_lods: Vec<RoundLod3d>,
     /// Line-list feature edges stored after every triangle range; empty when absent.
@@ -94,14 +113,14 @@ impl Mesh3d {
     }
     /// Append feature edges of the full-resolution triangles.
     /// Append edges already computed for this mesh's vertices.
-    pub(crate) fn append_edges(&mut self, lines: Vec<u32>) {
+    pub(crate) fn append_edges(&mut self, lines: Vec<u16>) {
         let start = self.indices.len() as u32;
         self.indices.extend(lines);
         self.edges = start..self.indices.len() as u32;
     }
     pub(crate) fn add_edges(&mut self, generators: bool) {
         let fine = self.fine_index_count();
-        let edges = edges::feature_edges(&self.vertices, &self.indices[..fine], generators);
+        let edges = edges::feature_edges_u16(&self.vertices, &self.indices[..fine], generators);
         let start = self.indices.len() as u32;
         self.indices.extend(edges);
         self.edges = start..self.indices.len() as u32;
@@ -755,7 +774,7 @@ impl PreparedBoard3d {
     }
     pub fn upload_bytes(&self) -> usize {
         self.vertex_count() * size_of::<Vertex3d>()
-            + self.index_count() * 4
+            + self.index_count() * size_of::<u16>()
             + self.instance_count() * size_of::<Instance3d>()
     }
     pub fn allocation_bytes(&self) -> usize {
@@ -765,7 +784,7 @@ impl PreparedBoard3d {
                 .iter()
                 .map(|m| {
                     m.vertices.capacity() * size_of::<Vertex3d>()
-                        + m.indices.capacity() * 4
+                        + m.indices.capacity() * size_of::<u16>()
                         + m.round_lods.capacity() * size_of::<RoundLod3d>()
                 })
                 .sum::<usize>()
@@ -908,9 +927,7 @@ impl PreparedBoard3d {
                         .0
                     {
                         let points = triangle.map(|i| {
-                            let mut p: [f32; 3] = mesh.vertices[i as usize].position[..3]
-                                .try_into()
-                                .unwrap_or([0.0; 3]);
+                            let mut p = mesh.vertices[i as usize].position;
                             p[0] += p[0].signum() * source.extension;
                             p
                         });
@@ -938,7 +955,7 @@ struct Identity {
 }
 struct Group {
     vertices: Vec<Vertex3d>,
-    indices: Vec<u32>,
+    indices: Vec<u16>,
     instances: Vec<Instance3d>,
     sources: Vec<u32>,
     bounds: Option<Bounds3>,
@@ -946,16 +963,16 @@ struct Group {
     round_lods: Vec<RoundLod3d>,
     /// Feature edges of static sources, computed per source before tiling so
     /// tile and page seams never read as outlines. Unused for shared prototypes.
-    edge_lines: Vec<u32>,
+    edge_lines: Vec<u16>,
 }
 impl Group {
     fn allocation_bytes(&self) -> usize {
         self.vertices.capacity() * size_of::<Vertex3d>()
-            + self.indices.capacity() * 4
+            + self.indices.capacity() * size_of::<u16>()
             + self.instances.capacity() * size_of::<Instance3d>()
             + self.sources.capacity() * 4
             + self.round_lods.capacity() * size_of::<RoundLod3d>()
-            + self.edge_lines.capacity() * 4
+            + self.edge_lines.capacity() * size_of::<u16>()
     }
 }
 struct Builder<'a> {
