@@ -6,6 +6,7 @@ mod parallel;
 pub mod raster;
 mod round;
 mod spatial;
+mod trace_chain;
 use super::solid::{PadSolidSource, PreparedSolid, SolidPrepareError, ViaWallSpan};
 use pomelo_core::{
     display::{BoardDisplay, DisplayCategory},
@@ -312,7 +313,8 @@ impl PreparedBoard3d {
             limits,
             cancel,
         };
-        for segment in &board.segments {
+        let mut eligible_straight = Vec::new();
+        for (seg_idx, segment) in board.segments.iter().enumerate() {
             cancel.check().map_err(|e| fail(e.into()))?;
             if let Some(&z) = heights.get(&segment.layer)
                 && only.is_none_or(|layer| layer == segment.layer)
@@ -329,7 +331,18 @@ impl PreparedBoard3d {
                 )
                 .map_err(fail)?;
                 if cuts.is_empty() {
-                    builder.add_trace(segment, z, preview.chord_mm)?;
+                    let length = segment.a.distance(segment.b);
+                    if segment.arc.is_none()
+                        && segment.bond_wire.is_none()
+                        && length.is_finite()
+                        && length > 1e-9
+                        && segment.width.is_finite()
+                        && segment.width > 0.0
+                    {
+                        eligible_straight.push(seg_idx);
+                    } else {
+                        builder.add_trace(segment, z, preview.chord_mm)?;
+                    }
                 } else {
                     let remaining = SolidLimits {
                         max_allocation_bytes: remaining
@@ -347,6 +360,30 @@ impl PreparedBoard3d {
                     );
                     builder.add_static(prepared, segment.layer)?;
                 }
+            }
+        }
+        let (chained, singletons) = trace_chain::build_trace_chains(
+            &board.segments,
+            &eligible_straight,
+            &heights,
+            builder.origin,
+            preview.chord_mm,
+        );
+        for built in chained {
+            cancel.check().map_err(|e| fail(e.into()))?;
+            builder.add_prebuilt_static(
+                built.meta,
+                built.bounds,
+                built.mesh,
+                &built.edge_lines,
+                built.layer,
+            )?;
+        }
+        for idx in singletons {
+            cancel.check().map_err(|e| fail(e.into()))?;
+            let segment = &board.segments[idx];
+            if let Some(&z) = heights.get(&segment.layer) {
+                builder.add_trace(segment, z, preview.chord_mm)?;
             }
         }
         for zone in &board.zones {

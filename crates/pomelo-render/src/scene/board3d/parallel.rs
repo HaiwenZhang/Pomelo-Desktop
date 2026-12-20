@@ -121,8 +121,9 @@ impl PreparedBoard3d {
                 .count()
                 .saturating_mul(32);
         }
-        // Keep one eighth for merge metadata and the rebuilt spatial indexes.
-        let allowance = limits.max_allocation_bytes / 8 * 7;
+        // Keep up to 128 MiB (or 1/8 on small budgets) for merge metadata and rebuilt spatial indexes.
+        let merge_reserve = (limits.max_allocation_bytes / 8).min(128 * 1024 * 1024);
+        let allowance = limits.max_allocation_bytes.saturating_sub(merge_reserve);
         jobs.sort_by_key(|j| std::cmp::Reverse(j.2));
         let worker_count = workers.min(jobs.len());
         struct BudgetPool {

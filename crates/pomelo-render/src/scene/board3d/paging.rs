@@ -210,6 +210,74 @@ impl Builder<'_> {
         drop(solid);
         // Edges of the whole source, each owned by one triangle that uses it.
         let lines = super::edges::feature_edges(&mesh.vertices, &mesh.indices, false);
+        self.add_static_mesh(id, mesh, &lines, layer)
+    }
+
+    /// Pack an already-welded world-space (origin-relative) static mesh with explicit
+    /// boundary edge lines, bypassing redundant welding and feature-edge detection.
+    pub(super) fn add_prebuilt_static(
+        &mut self,
+        meta: Identity,
+        bounds: Bounds3,
+        mut mesh: Mesh3d,
+        lines: &[u32],
+        layer: LayerId,
+    ) -> Result<(), SolidPrepareError> {
+        if mesh.indices.is_empty() {
+            return Ok(());
+        }
+        let id = self.source(meta, bounds, [0.0, 0.0, 1.0, 0.0])?;
+        for vertex in &mut mesh.vertices {
+            vertex.owner = [id, 0, 0, 0];
+        }
+        let tile_min = self.tile(bounds.min);
+        let tile_max = self.tile(bounds.max);
+        let v_limit = PAGE_VERTICES.min(self.limits.max_vertices);
+        let i_limit = PAGE_INDICES.min(self.limits.max_indices);
+        if tile_min == tile_max && mesh.vertices.len() <= v_limit && mesh.indices.len() <= i_limit {
+            let mut group = if let Some(&g) = self.static_groups.get(&(layer, tile_min)) {
+                g
+            } else {
+                self.static_group(layer, tile_min)?
+            };
+            if self.groups[group].vertices.len() + mesh.vertices.len() > v_limit
+                || self.groups[group].indices.len() + mesh.indices.len() > i_limit
+            {
+                group = self.static_group(layer, tile_min)?;
+            }
+            let start = self.groups[group].indices.len() as u32;
+            let g = &mut self.groups[group];
+            let before = g.allocation_bytes();
+            let base = g.vertices.len() as u32;
+            g.vertices
+                .try_reserve(mesh.vertices.len())
+                .map_err(|_| Self::error(SolidError::Allocation))?;
+            g.indices
+                .try_reserve(mesh.indices.len())
+                .map_err(|_| Self::error(SolidError::Allocation))?;
+            g.edge_lines
+                .try_reserve(lines.len())
+                .map_err(|_| Self::error(SolidError::Allocation))?;
+            g.vertices.extend(mesh.vertices);
+            g.indices.extend(mesh.indices.into_iter().map(|i| base + i));
+            g.edge_lines.extend(lines.iter().map(|&i| base + i));
+            include(&mut g.bounds, bounds);
+            self.group_bytes += g.allocation_bytes() - before;
+            self.part(id, group, start)?;
+            self.sources[id as usize - 1].parts.end = self.parts.len();
+            self.remaining()?;
+            return Ok(());
+        }
+        self.add_static_mesh(id, mesh, lines, layer)
+    }
+
+    fn add_static_mesh(
+        &mut self,
+        id: u32,
+        mesh: Mesh3d,
+        lines: &[u32],
+        layer: LayerId,
+    ) -> Result<(), SolidPrepareError> {
         let mut owned: HashMap<u32, Vec<[u32; 2]>> = HashMap::new();
         {
             let mut by_edge: HashMap<(u32, u32), u32> = HashMap::new();

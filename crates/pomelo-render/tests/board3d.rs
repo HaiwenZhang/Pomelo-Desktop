@@ -1154,3 +1154,204 @@ fn large_zones_split_into_tiles_outline_only_their_boundary() {
     }
     assert!(lines > 0);
 }
+
+fn top_face_area_2d(board: &PreparedBoard3d) -> f64 {
+    let z_top = board.bounds.max[2] as f32;
+    let mut area = 0.0_f64;
+    for page in &board.pages {
+        let mesh = &board.meshes[page.mesh];
+        let tri_end = mesh.fine_index_count();
+        for inst in &page.instances {
+            let [tx, ty, c, s] = inst.transform.map(f64::from);
+            let ext = if inst.owner[1] == 1 {
+                f64::from(f32::from_bits(inst.owner[2]))
+            } else {
+                0.0
+            };
+            let world_xy = |v: [f32; 4]| {
+                let mut x = f64::from(v[0]);
+                if ext != 0.0 {
+                    x += x.signum() * ext;
+                }
+                let y = f64::from(v[1]);
+                (c * x - s * y + tx, s * x + c * y + ty)
+            };
+            for tri in mesh.indices[..tri_end].as_chunks::<3>().0 {
+                let a = mesh.vertices[tri[0] as usize].position;
+                let b = mesh.vertices[tri[1] as usize].position;
+                let d = mesh.vertices[tri[2] as usize].position;
+                if (a[2] - z_top).abs() < 1e-4
+                    && (b[2] - z_top).abs() < 1e-4
+                    && (d[2] - z_top).abs() < 1e-4
+                {
+                    let (ax, ay) = world_xy(a);
+                    let (bx, by) = world_xy(b);
+                    let (dx, dy) = world_xy(d);
+                    area += 0.5 * ((bx - ax) * (dy - ay) - (by - ay) * (dx - ax)).abs();
+                }
+            }
+        }
+    }
+    area
+}
+
+#[test]
+fn chained_same_width_traces_eliminate_joint_overlap_and_preserve_per_segment_picking() {
+    let mut input = source();
+    input.pins.clear();
+    input.vias.clear();
+    input.zones.clear();
+    input.bounds = Bounds {
+        min: Point::new(-2.0, -2.0),
+        max: Point::new(14.0, 10.0),
+    };
+    let make_seg = |id: u32, a: (f64, f64), b: (f64, f64)| Segment {
+        id: ObjectId(id),
+        track_id: ObjectId(100),
+        layer: LayerId(0),
+        net: NetId(1),
+        a: Point::new(a.0, a.1),
+        b: Point::new(b.0, b.1),
+        width: 1.0,
+        arc: None,
+        bond_wire: None,
+    };
+    // 4-segment chain: collinear at (4,0), 90 deg left at (8,0), 45 deg right at (8,4).
+    input.segments = vec![
+        make_seg(1, (0.0, 0.0), (4.0, 0.0)),
+        make_seg(2, (4.0, 0.0), (8.0, 0.0)),
+        make_seg(3, (8.0, 0.0), (8.0, 4.0)),
+        make_seg(4, (8.0, 4.0), (11.0, 7.0)),
+    ];
+    let board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup::default(),
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(board.warning_count, 0);
+    assert_eq!(board.sources.len(), 4);
+
+    // Exact analytical union area (w = 1.0, r = 0.5):
+    // seg1(4) + seg2(4) + seg3(4) + seg4(3*sqrt(2)) = 16.24264 mm of centerline
+    // Minus inner miter overlap at 90 deg (-r^2 * tan(45°) + outer quarter arc r^2*pi/4 = r^2*(pi/4 - 1))
+    // Minus inner miter overlap at 45 deg (r^2*(pi/8 - tan(22.5°)))
+    // Plus two free semicircle caps (+pi*r^2)
+    let r = 0.5_f64;
+    let total_len = 4.0 + 4.0 + 4.0 + (3.0_f64).hypot(3.0);
+    let corner_90 = r * r * (std::f64::consts::FRAC_PI_4 - 1.0);
+    let corner_45 = r * r * (std::f64::consts::FRAC_PI_8 - (std::f64::consts::FRAC_PI_8).tan());
+    let caps = std::f64::consts::PI * r * r;
+    let expected_union_area = total_len * 1.0 + corner_90 + corner_45 + caps;
+    let actual_area = top_face_area_2d(&board);
+    // Overlapping capsules would add ~3 * pi * r^2 = +2.356 mm^2 of extra area.
+    assert!(
+        (actual_area - expected_union_area).abs() < 0.03,
+        "actual top area {actual_area:.4} != exact union area {expected_union_area:.4} (would be {:.4} with capsule discs)",
+        total_len + 4.0 * caps
+    );
+
+    // No outline edge may cross through the interior of any joint (4,0), (8,0), (8,4).
+    let joints = [(4.0_f64, 0.0_f64), (8.0, 0.0), (8.0, 4.0)];
+    let mut edge_count = 0usize;
+    for mesh in &board.meshes {
+        let edges = &mesh.indices[mesh.edges.start as usize..mesh.edges.end as usize];
+        for line in edges.as_chunks::<2>().0 {
+            let a = mesh.vertices[line[0] as usize].position;
+            let b = mesh.vertices[line[1] as usize].position;
+            let mx = f64::from(a[0] + b[0]) * 0.5 + board.origin.x;
+            let my = f64::from(a[1] + b[1]) * 0.5 + board.origin.y;
+            for &(jx, jy) in &joints {
+                let dist = (mx - jx).hypot(my - jy);
+                assert!(
+                    dist > 0.35,
+                    "unexpected interior seam/disc edge with midpoint ({mx:.3}, {my:.3}) near joint ({jx}, {jy})"
+                );
+            }
+            edge_count += 1;
+        }
+    }
+    assert!(edge_count > 0);
+
+    // Every original segment keeps its own pickable identity.
+    let display = BoardDisplay::default();
+    let materials = board.materials(&input, &display, &MaterialOptions::plain());
+    for (x, y, expected_id) in [(2.0, 0.0, 1), (6.0, 0.0, 2), (8.0, 2.0, 3), (9.5, 5.5, 4)] {
+        let ray = PickRay3d {
+            origin: [x, y, 5.0],
+            direction: [0.0, 0.0, -1.0],
+            length: 10.0,
+        };
+        assert_eq!(
+            board.pick(ray, &materials, pomelo_core::picking::PickFilter::default()),
+            Some(SelectedObject::Segment(ObjectId(expected_id))),
+            "ray at ({x}, {y}) must pick Segment({expected_id})"
+        );
+    }
+}
+
+#[test]
+fn closed_loop_traces_and_different_net_or_width_joints_behave_correctly() {
+    let mut input = source();
+    input.pins.clear();
+    input.vias.clear();
+    input.zones.clear();
+    input.bounds = Bounds {
+        min: Point::new(-2.0, -2.0),
+        max: Point::new(20.0, 10.0),
+    };
+    let make_seg = |id: u32, net: u32, width: f64, a: (f64, f64), b: (f64, f64)| Segment {
+        id: ObjectId(id),
+        track_id: ObjectId(id),
+        layer: LayerId(0),
+        net: NetId(net),
+        a: Point::new(a.0, a.1),
+        b: Point::new(b.0, b.1),
+        width,
+        arc: None,
+        bond_wire: None,
+    };
+
+    // Closed 4x4 square loop of width 1.0 mm (r = 0.5).
+    input.segments = vec![
+        make_seg(1, 1, 1.0, (0.0, 0.0), (4.0, 0.0)),
+        make_seg(2, 1, 1.0, (4.0, 0.0), (4.0, 4.0)),
+        make_seg(3, 1, 1.0, (4.0, 4.0), (0.0, 4.0)),
+        make_seg(4, 1, 1.0, (0.0, 4.0), (0.0, 0.0)),
+    ];
+    let loop_board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup::default(),
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(loop_board.warning_count, 0);
+    assert_eq!(loop_board.sources.len(), 4);
+    // Exact area of 4x4 centerline rounded-outer square of width 1.0:
+    // 4 * 4.0 * 1.0 + 4 * 0.25 * (pi/4 - 1) = 16 + pi/4 - 1 = 15.7854 mm^2.
+    let expected_loop_area = 16.0 + std::f64::consts::FRAC_PI_4 - 1.0;
+    let actual_loop_area = top_face_area_2d(&loop_board);
+    assert!(
+        (actual_loop_area - expected_loop_area).abs() < 0.03,
+        "closed loop area {actual_loop_area:.4} != {expected_loop_area:.4}"
+    );
+
+    // Touching segments with different widths or different nets remain separate capsules.
+    input.segments = vec![
+        make_seg(10, 1, 0.2, (10.0, 0.0), (14.0, 0.0)),
+        make_seg(11, 1, 0.4, (14.0, 0.0), (18.0, 0.0)),
+        make_seg(12, 2, 0.4, (18.0, 0.0), (18.0, 4.0)),
+    ];
+    let diff_board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup::default(),
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(diff_board.warning_count, 0);
+    assert_eq!(diff_board.sources.len(), 3);
+    assert_eq!(diff_board.instance_count(), 3);
+}
