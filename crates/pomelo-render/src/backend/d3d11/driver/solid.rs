@@ -35,6 +35,7 @@ pub(crate) struct SolidDriver {
     depth_write: ID3D11DepthStencilState,
     depth_read: ID3D11DepthStencilState,
     rasterizer: ID3D11RasterizerState,
+    rasterizer_cull_back: ID3D11RasterizerState,
     targets: Option<Targets>,
 }
 impl Device<'_> {
@@ -132,7 +133,8 @@ impl SolidDriver {
                 InstanceDataStepRate: u32::from(slot == 1),
             },
         );
-        let (mut depth_write, mut depth_read, mut rasterizer) = (None, None, None);
+        let (mut depth_write, mut depth_read, mut rasterizer, mut rasterizer_cull_back) =
+            (None, None, None, None);
         let (mut opaque_blend, mut transparent_blend, mut composite_blend) = (None, None, None);
         // SAFETY: shader blobs and descriptor slices remain live throughout synchronous COM calls.
         unsafe {
@@ -187,11 +189,23 @@ impl SolidDriver {
                 &D3D11_RASTERIZER_DESC {
                     FillMode: D3D11_FILL_SOLID,
                     CullMode: D3D11_CULL_NONE,
+                    FrontCounterClockwise: true.into(),
                     DepthClipEnable: true.into(),
                     ScissorEnable: true.into(),
                     ..Default::default()
                 },
                 Some(&mut rasterizer),
+            )?;
+            device.raw.CreateRasterizerState(
+                &D3D11_RASTERIZER_DESC {
+                    FillMode: D3D11_FILL_SOLID,
+                    CullMode: D3D11_CULL_BACK,
+                    FrontCounterClockwise: true.into(),
+                    DepthClipEnable: true.into(),
+                    ScissorEnable: true.into(),
+                    ..Default::default()
+                },
+                Some(&mut rasterizer_cull_back),
             )?;
             let mut blend = D3D11_BLEND_DESC::default();
             let component = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -248,6 +262,7 @@ impl SolidDriver {
             depth_write: depth_write.context("SOLID_DEPTH")?,
             depth_read: depth_read.context("SOLID_DEPTH")?,
             rasterizer: rasterizer.context("SOLID_RASTERIZER")?,
+            rasterizer_cull_back: rasterizer_cull_back.context("SOLID_RASTERIZER")?,
             opaque_blend: opaque_blend.context("SOLID_BLEND")?,
             transparent_blend: transparent_blend.context("SOLID_BLEND")?,
             composite_blend: composite_blend.context("SOLID_BLEND")?,
@@ -349,7 +364,7 @@ impl SolidDriver {
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.uniforms.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.uniforms.clone())]));
             ctx.PSSetShaderResources(3, Some(std::slice::from_ref(&draw.material.view)));
-            ctx.RSSetState(&self.rasterizer);
+            ctx.RSSetState(&self.rasterizer_cull_back);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: draw.size[0] as f32,
                 Height: draw.size[1] as f32,
@@ -432,6 +447,7 @@ impl SolidDriver {
         // SAFETY: transparent MRTs share the opaque depth size; composition unbinds MRTs before sampling.
         unsafe {
             if !draw.transparent.is_empty() {
+                ctx.RSSetState(&self.rasterizer);
                 ctx.ClearRenderTargetView(&t.accum.view, &[0.0; 4]);
                 ctx.ClearRenderTargetView(&t.reveal.view, &[1.0; 4]);
                 ctx.OMSetRenderTargets(
@@ -443,6 +459,7 @@ impl SolidDriver {
                 ctx.PSSetShader(&self.transparent, None);
                 calls += geometry(draw.transparent, false);
             }
+            ctx.RSSetState(&self.rasterizer);
             ctx.OMSetRenderTargets(Some(&previous.targets), None);
             ctx.OMSetDepthStencilState(None, 0);
             ctx.OMSetBlendState(&self.composite_blend, None, u32::MAX);

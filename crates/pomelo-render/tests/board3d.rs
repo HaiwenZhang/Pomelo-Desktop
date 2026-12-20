@@ -1669,3 +1669,78 @@ fn patch_hover_materials_matches_full_materials_across_transitions() {
         }
     }
 }
+
+#[test]
+fn all_3d_solids_and_lods_have_positive_outward_ccw_signed_volume() {
+    let mut input = source();
+    // Add an arc trace and chained trace corner as well.
+    let arc_end = Point::new(4.0, 2.0);
+    input.segments.push(Segment {
+        id: ObjectId(90),
+        track_id: ObjectId(90),
+        layer: LayerId(0),
+        net: NetId(1),
+        a: Point::new(2.0, 0.0),
+        b: arc_end,
+        width: 0.4,
+        arc: Some(pomelo_core::model::Arc {
+            center: Point::new(2.0, 2.0),
+            radius: 2.0,
+            start: -std::f64::consts::FRAC_PI_2,
+            sweep: std::f64::consts::FRAC_PI_2,
+        }),
+        bond_wire: None,
+    });
+    input.segments.push(Segment {
+        id: ObjectId(91),
+        track_id: ObjectId(90),
+        layer: LayerId(0),
+        net: NetId(1),
+        a: arc_end,
+        b: Point::new(4.0, 4.0),
+        width: 0.4,
+        arc: None,
+        bond_wire: None,
+    });
+    let board = PreparedBoard3d::preview(
+        &input,
+        PreviewStackup {
+            dielectric: true,
+            ..PreviewStackup::default()
+        },
+        SolidLimits::default(),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(board.warning_count, 0);
+    let signed_volume = |verts: &[pomelo_render::scene::board3d::Vertex3d], tris: &[u16]| -> f64 {
+        let mut vol6 = 0.0_f64;
+        for t in tris.as_chunks::<3>().0 {
+            let a = verts[t[0] as usize].position.map(f64::from);
+            let b = verts[t[1] as usize].position.map(f64::from);
+            let c = verts[t[2] as usize].position.map(f64::from);
+            vol6 += a[0] * (b[1] * c[2] - b[2] * c[1])
+                + a[1] * (b[2] * c[0] - b[0] * c[2])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        }
+        vol6 / 6.0
+    };
+    for (mesh_idx, mesh) in board.meshes.iter().enumerate() {
+        let fine = mesh.fine_index_count();
+        let vol = signed_volume(&mesh.vertices, &mesh.indices[..fine]);
+        assert!(
+            vol > 0.0,
+            "mesh {mesh_idx} fine triangles must be outward-CCW (signed volume > 0), got {vol}"
+        );
+        for (lod_idx, lod) in mesh.round_lods.iter().enumerate() {
+            let lod_vol = signed_volume(
+                &mesh.vertices,
+                &mesh.indices[lod.indices.start as usize..lod.indices.end as usize],
+            );
+            assert!(
+                lod_vol > 0.0,
+                "mesh {mesh_idx} LOD {lod_idx} must be outward-CCW (signed volume > 0), got {lod_vol}"
+            );
+        }
+    }
+}

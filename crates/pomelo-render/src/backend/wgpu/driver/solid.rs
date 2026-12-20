@@ -211,7 +211,11 @@ impl SolidDriver {
                         &opaque_targets
                     },
                 }),
-                primitive: PrimitiveState::default(),
+                primitive: PrimitiveState {
+                    front_face: FrontFace::Ccw,
+                    cull_mode: if transparent { None } else { Some(Face::Back) },
+                    ..Default::default()
+                },
                 depth_stencil: Some(DepthStencilState {
                     format: TextureFormat::Depth32Float,
                     depth_write_enabled: Some(!transparent),

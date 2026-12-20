@@ -533,50 +533,56 @@ impl SolidPipeline {
             stretch: z_map.uniforms().1,
         };
         let sizes = [material.size as u32];
-        let draw = |encoder: &RenderCommandEncoderRef, batches: &[usize], edges: bool| {
-            encoder.set_cull_mode(MTLCullMode::None);
-            encoder.set_vertex_bytes(
-                0,
-                size_of::<SolidUniforms>() as u64,
-                bytemuck::bytes_of(&uniforms).as_ptr().cast(),
-            );
-            encoder.set_fragment_buffer(3, Some(&material.raw), 0);
-            encoder.set_fragment_bytes(4, size_of_val(&sizes) as u64, sizes.as_ptr().cast());
-            let mut calls = 0;
-            for &i in batches {
-                let b = &frame.scene.pages[i];
-                if !self.visible_mask[i] {
-                    continue;
-                }
-                let (Some(mesh), Some(instances)) = (&self.meshes[b.mesh], &self.instances[i])
-                else {
-                    continue;
-                };
-                encoder.set_vertex_buffer(1, Some(&mesh.vertices.raw), 0);
-                encoder.set_vertex_buffer(2, Some(&instances.raw), 0);
-                calls += 1;
-                let indices = if edges {
-                    frame.scene.meshes[b.mesh].edges.clone()
+        let draw =
+            |encoder: &RenderCommandEncoderRef, batches: &[usize], edges: bool, cull_back: bool| {
+                encoder.set_front_facing_winding(MTLWinding::CounterClockwise);
+                encoder.set_cull_mode(if cull_back {
+                    MTLCullMode::Back
                 } else {
-                    frame.scene.meshes[b.mesh].draw_indices(uniforms.parameters[3])
-                };
-                encoder.draw_indexed_primitives_instanced_base_instance(
-                    if edges {
-                        MTLPrimitiveType::Line
-                    } else {
-                        MTLPrimitiveType::Triangle
-                    },
-                    u64::from(indices.end - indices.start),
-                    MTLIndexType::UInt16,
-                    &mesh.indices.raw,
-                    u64::from(indices.start) * 2,
-                    b.instances.len() as u64,
+                    MTLCullMode::None
+                });
+                encoder.set_vertex_bytes(
                     0,
-                    0,
+                    size_of::<SolidUniforms>() as u64,
+                    bytemuck::bytes_of(&uniforms).as_ptr().cast(),
                 );
-            }
-            calls
-        };
+                encoder.set_fragment_buffer(3, Some(&material.raw), 0);
+                encoder.set_fragment_bytes(4, size_of_val(&sizes) as u64, sizes.as_ptr().cast());
+                let mut calls = 0;
+                for &i in batches {
+                    let b = &frame.scene.pages[i];
+                    if !self.visible_mask[i] {
+                        continue;
+                    }
+                    let (Some(mesh), Some(instances)) = (&self.meshes[b.mesh], &self.instances[i])
+                    else {
+                        continue;
+                    };
+                    encoder.set_vertex_buffer(1, Some(&mesh.vertices.raw), 0);
+                    encoder.set_vertex_buffer(2, Some(&instances.raw), 0);
+                    calls += 1;
+                    let indices = if edges {
+                        frame.scene.meshes[b.mesh].edges.clone()
+                    } else {
+                        frame.scene.meshes[b.mesh].draw_indices(uniforms.parameters[3])
+                    };
+                    encoder.draw_indexed_primitives_instanced_base_instance(
+                        if edges {
+                            MTLPrimitiveType::Line
+                        } else {
+                            MTLPrimitiveType::Triangle
+                        },
+                        u64::from(indices.end - indices.start),
+                        MTLIndexType::UInt16,
+                        &mesh.indices.raw,
+                        u64::from(indices.start) * 2,
+                        b.instances.len() as u64,
+                        0,
+                        0,
+                    );
+                }
+                calls
+            };
         let mut calls = 0;
         let pass = RenderPassDescriptor::new();
         let color = pass
@@ -595,11 +601,11 @@ impl SolidPipeline {
         let encoder = device.command_buffer.new_render_command_encoder(pass);
         encoder.set_render_pipeline_state(&self.opaque);
         encoder.set_depth_stencil_state(&self.depth_write);
-        calls += draw(encoder, &self.opaque_batches, false);
+        calls += draw(encoder, &self.opaque_batches, false, true);
         if !self.edge_batches.is_empty() {
             encoder.set_render_pipeline_state(&self.edges);
             encoder.set_depth_stencil_state(&self.depth_read);
-            calls += draw(encoder, &self.edge_batches, true);
+            calls += draw(encoder, &self.edge_batches, true, false);
         }
         encoder.end_encoding();
         if !self.transparent_batches.is_empty() {
@@ -624,7 +630,7 @@ impl SolidPipeline {
             let encoder = device.command_buffer.new_render_command_encoder(pass);
             encoder.set_render_pipeline_state(&self.transparent);
             encoder.set_depth_stencil_state(&self.depth_read);
-            calls += draw(encoder, &self.transparent_batches, false);
+            calls += draw(encoder, &self.transparent_batches, false, false);
             encoder.end_encoding();
         }
         let pass = RenderPassDescriptor::new();
