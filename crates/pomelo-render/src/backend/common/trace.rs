@@ -8,6 +8,7 @@ use super::driver::{
 };
 use super::net_runs::NetRuns;
 use super::pad_overlay::OverlayKey;
+use super::pad_ranges::PadRanges;
 use super::pad_visibility::Accepted;
 use super::{Device, NativeGpuContext};
 use crate::split_position;
@@ -24,16 +25,19 @@ struct Chunk {
     count: usize,
     buffer: Buffer,
     nets: NetRuns,
+    ranges: PadRanges,
 }
 struct ChunkView<'a> {
     start: usize,
     count: usize,
     buffer: &'a Buffer,
     nets: &'a NetRuns,
+    ranges: &'a PadRanges,
 }
 struct IndexedBuffer {
     buffer: Buffer,
     nets: NetRuns,
+    ranges: PadRanges,
 }
 pub(crate) struct UploadedTracks<S: InstanceSource = PreparedTracks> {
     pub source: Arc<S>,
@@ -115,6 +119,7 @@ impl<S: InstanceSource> UploadedTracks<S> {
                 count: chunk.count,
                 buffer: &chunk.buffer,
                 nets: &chunk.nets,
+                ranges: &chunk.ranges,
             })
             .chain(self.spatial.iter().flat_map(|cache| {
                 cache.slots.iter().filter_map(|slot| {
@@ -123,6 +128,7 @@ impl<S: InstanceSource> UploadedTracks<S> {
                         count: slot.range.len(),
                         buffer: &payload.buffer,
                         nets: &payload.nets,
+                        ranges: &payload.ranges,
                     })
                 })
             }))
@@ -168,8 +174,13 @@ impl<S: InstanceSource> UploadedTracks<S> {
                     continue;
                 }
                 let buffer = device.structured_buffer(data, size_of::<S::Instance>())?;
-                let nets = NetRuns::build(self.source.as_ref(), range)?;
-                cache.slots[index].payload = Some(IndexedBuffer { buffer, nets });
+                let nets = NetRuns::build(self.source.as_ref(), range.clone())?;
+                let ranges = build_source_ranges(self.source.as_ref(), range)?;
+                cache.slots[index].payload = Some(IndexedBuffer {
+                    buffer,
+                    nets,
+                    ranges,
+                });
                 *budget -= data.len();
                 bytes += data.len() as u64;
                 self.lifetime_bytes += data.len() as u64;
@@ -188,6 +199,7 @@ impl<S: InstanceSource> UploadedTracks<S> {
             }
             let buffer = device.structured_buffer(data, size_of::<S::Instance>())?;
             let nets = NetRuns::build(self.source.as_ref(), start..start + count)?;
+            let ranges = build_source_ranges(self.source.as_ref(), start..start + count)?;
             bytes += data.len() as u64;
             self.lifetime_bytes += data.len() as u64;
             *budget -= data.len();
@@ -196,6 +208,7 @@ impl<S: InstanceSource> UploadedTracks<S> {
                 count,
                 buffer,
                 nets,
+                ranges,
             });
             self.uploaded += count;
         }
@@ -344,6 +357,43 @@ impl Pipeline {
         if rect.right <= rect.left || rect.bottom <= rect.top {
             return Ok(0);
         }
+        let cull_rect = match context.device.clip_override() {
+            Some(limit) => match rect.intersect(limit) {
+                Some(clipped) => clipped,
+                None => return Ok(0),
+            },
+            None => rect,
+        };
+        let view_min_corner = camera.view_to_board(
+            pomelo_core::model::Point::new(
+                f64::from(cull_rect.left) - f64::from(bounds.origin.x.0),
+                f64::from(cull_rect.top) - f64::from(bounds.origin.y.0),
+            ),
+            f64::from(width),
+            f64::from(height),
+        );
+        let view_max_corner = camera.view_to_board(
+            pomelo_core::model::Point::new(
+                f64::from(cull_rect.right) - f64::from(bounds.origin.x.0),
+                f64::from(cull_rect.bottom) - f64::from(bounds.origin.y.0),
+            ),
+            f64::from(width),
+            f64::from(height),
+        );
+        let base_view_bounds = [
+            view_min_corner.x.min(view_max_corner.x),
+            view_min_corner.y.min(view_max_corner.y),
+            view_min_corner.x.max(view_max_corner.x),
+            view_min_corner.y.max(view_max_corner.y),
+        ];
+        let base_view_span = (base_view_bounds[2] - base_view_bounds[0])
+            .max(base_view_bounds[3] - base_view_bounds[1]);
+        let covers_board = frame.bounds.is_valid()
+            && context.device.clip_override().is_none()
+            && base_view_bounds[0] <= frame.bounds.min.x
+            && base_view_bounds[2] >= frame.bounds.max.x
+            && base_view_bounds[1] <= frame.bounds.min.y
+            && base_view_bounds[3] >= frame.bounds.max.y;
         let (selection_id, selection_kind, highlight) = match frame.highlighted_trace {
             Some((board::TraceSelection::Segment(id), color)) => (id.0, 2, color),
             Some((board::TraceSelection::Track(id), color)) => (id.0, 3, color),
@@ -386,6 +436,12 @@ impl Pipeline {
             && !context.device.in_stencil_scope()
             && matches!(scope, board::TraceScope::All | board::TraceScope::Layer(_));
         let mut union_draws: Vec<TraceBatchDraw<'_, Buffer>> = Vec::new();
+        let mut union_bounds = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
         let mut has_priority = false;
         let mut multi_color = false;
         let mut first_color: Option<[f32; 4]> = None;
@@ -565,6 +621,32 @@ impl Pipeline {
                                 vertices: chunk.buffer,
                                 instances: (cursor - span_start) as u32,
                             });
+                            let span_len = cursor - span_start;
+                            if span_len <= 16 {
+                                for idx in span_start..cursor {
+                                    if let Some(b) = cache.source.bounds(idx) {
+                                        union_bounds[0] = union_bounds[0].min(b.min.x);
+                                        union_bounds[1] = union_bounds[1].min(b.min.y);
+                                        union_bounds[2] = union_bounds[2].max(b.max.x);
+                                        union_bounds[3] = union_bounds[3].max(b.max.y);
+                                    } else {
+                                        union_bounds = [
+                                            f64::NEG_INFINITY,
+                                            f64::NEG_INFINITY,
+                                            f64::INFINITY,
+                                            f64::INFINITY,
+                                        ];
+                                    }
+                                }
+                            } else {
+                                let b = chunk.ranges.range_bounds(
+                                    (span_start - chunk.start)..(cursor - chunk.start),
+                                );
+                                union_bounds[0] = union_bounds[0].min(b[0]);
+                                union_bounds[1] = union_bounds[1].min(b[1]);
+                                union_bounds[2] = union_bounds[2].max(b[2]);
+                                union_bounds[3] = union_bounds[3].max(b[3]);
+                            }
                             draws += 1;
                             continue;
                         }
@@ -608,18 +690,73 @@ impl Pipeline {
                         )
                     }
                 };
+                let mut culled = |range: std::ops::Range<usize>| {
+                    if covers_board || range.is_empty() {
+                        return filtered(range);
+                    }
+                    let magnitude = chunk
+                        .ranges
+                        .coordinate_magnitude()
+                        .max(camera.center.x.abs())
+                        .max(camera.center.y.abs());
+                    let padding = 6.0 * f64::from(frame.scale_factor) / camera.pixels_per_mm
+                        + magnitude * f64::from(f32::EPSILON).powi(2) * 8.0
+                        + base_view_span * f64::from(f32::EPSILON) * 8.0;
+                    let view = [
+                        base_view_bounds[0] - padding,
+                        base_view_bounds[1] - padding,
+                        base_view_bounds[2] + padding,
+                        base_view_bounds[3] + padding,
+                    ];
+                    let local = (range.start - chunk.start)..(range.end - chunk.start);
+                    chunk.ranges.visible(view, local, |sub| {
+                        filtered((sub.start + chunk.start)..(sub.end + chunk.start))
+                    })
+                };
                 if let Some((net, pointer)) = net_overlay
                     && pointer.is_none_or(|object| !chunk.nets.may_contain(object))
                 {
-                    chunk.nets.visible(net.0, start..end, filtered)?;
+                    chunk.nets.visible(net.0, start..end, culled)?;
                 } else if let Some(key) = overlay_key.as_ref() {
-                    cache.overlay(frame, key, start..end, filtered)?;
+                    cache.overlay(frame, key, start..end, culled)?;
                 } else {
-                    filtered(start..end)?;
+                    culled(start..end)?;
                 }
             }
         }
         if use_union && !union_draws.is_empty() {
+            let union_rect = if union_bounds.into_iter().all(f64::is_finite)
+                && union_bounds[0] <= union_bounds[2]
+                && union_bounds[1] <= union_bounds[3]
+            {
+                let a = camera.board_to_view(
+                    pomelo_core::model::Point::new(union_bounds[0], union_bounds[1]),
+                    f64::from(width),
+                    f64::from(height),
+                );
+                let b = camera.board_to_view(
+                    pomelo_core::model::Point::new(union_bounds[2], union_bounds[3]),
+                    f64::from(width),
+                    f64::from(height),
+                );
+                let pad = (6.0 * f64::from(frame.scale_factor)).ceil();
+                let tight = Rect {
+                    left: ((a.x.min(b.x) + f64::from(bounds.origin.x.0) - pad).floor() as i32)
+                        .max(rect.left),
+                    top: ((a.y.min(b.y) + f64::from(bounds.origin.y.0) - pad).floor() as i32)
+                        .max(rect.top),
+                    right: ((a.x.max(b.x) + f64::from(bounds.origin.x.0) + pad).ceil() as i32)
+                        .min(rect.right),
+                    bottom: ((a.y.max(b.y) + f64::from(bounds.origin.y.0) + pad).ceil() as i32)
+                        .min(rect.bottom),
+                };
+                if tight.right <= tight.left || tight.bottom <= tight.top {
+                    return Ok(draws);
+                }
+                tight
+            } else {
+                rect
+            };
             let union = self
                 .union
                 .as_ref()
@@ -643,12 +780,12 @@ impl Pipeline {
             let use_paint = frame.pass == board::OverlayPass::Base && multi_color;
             context
                 .device
-                .draw_trace_union_coverage(union, scratch, rect, &union_draws)?;
+                .draw_trace_union_coverage(union, scratch, union_rect, &union_draws)?;
             if use_paint {
                 context.device.draw_trace_union_paint(
                     union,
                     scratch,
-                    rect,
+                    union_rect,
                     has_priority,
                     &union_draws,
                 )?;
@@ -668,10 +805,10 @@ impl Pipeline {
                 ],
                 canvas: [bounds.origin.x.0, bounds.origin.y.0, width, height],
                 rect: [
-                    rect.left as f32,
-                    rect.top as f32,
-                    rect.right as f32,
-                    rect.bottom as f32,
+                    union_rect.left as f32,
+                    union_rect.top as f32,
+                    union_rect.right as f32,
+                    union_rect.bottom as f32,
                 ],
                 color: first_color.unwrap_or(frame.fallback_color),
                 params: [mode, u32::from(use_paint), tex_size[0], tex_size[1]],
@@ -682,9 +819,26 @@ impl Pipeline {
                 &composite,
                 frame.brightness,
                 frame.pattern.map_or([0xffff; 16], |pattern| pattern.rows()),
-                rect,
+                union_rect,
             )?;
         }
         Ok(draws)
     }
+}
+
+fn build_source_ranges<S: InstanceSource>(
+    source: &S,
+    range: std::ops::Range<usize>,
+) -> anyhow::Result<PadRanges> {
+    PadRanges::build(range.map(|index| {
+        source.bounds(index).map_or(
+            [
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::INFINITY,
+            ],
+            |b| [b.min.x, b.min.y, b.max.x, b.max.y],
+        )
+    }))
 }

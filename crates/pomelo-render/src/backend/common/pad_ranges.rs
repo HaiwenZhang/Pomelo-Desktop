@@ -55,6 +55,34 @@ impl PadRanges {
         self.bounds[1].into_iter().map(f64::abs).fold(0.0, f64::max)
     }
 
+    /// Conservative union bounding box of a local index range in O(log N) time.
+    pub(super) fn range_bounds(&self, range: Range<usize>) -> [f64; 4] {
+        let mut out = EMPTY;
+        self.visit_bounds(1, 0..self.leaves * LEAF, &range, &mut out);
+        out
+    }
+
+    fn visit_bounds(
+        &self,
+        node: usize,
+        span: Range<usize>,
+        range: &Range<usize>,
+        out: &mut [f64; 4],
+    ) {
+        if span.end <= range.start || span.start >= range.end || span.start >= self.count {
+            return;
+        }
+        if node >= self.leaves
+            || (span.start >= range.start && span.end.min(self.count) <= range.end)
+        {
+            include(out, self.bounds[node]);
+            return;
+        }
+        let middle = (span.start + span.end) / 2;
+        self.visit_bounds(node * 2, span.start..middle, range, out);
+        self.visit_bounds(node * 2 + 1, middle..span.end, range, out);
+    }
+
     pub(super) fn visible(
         &self,
         view: [f64; 4],
@@ -175,5 +203,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn range_bounds_covers_all_contained_elements() {
+        let values: Vec<_> = (0..64)
+            .map(|i| {
+                [
+                    i as f64,
+                    i as f64 * 2.0,
+                    i as f64 + 0.5,
+                    i as f64 * 2.0 + 1.0,
+                ]
+            })
+            .collect();
+        let ranges = PadRanges::build(values.iter().copied()).unwrap();
+        let b = ranges.range_bounds(10..27);
+        assert!(b[0] <= 10.0 && b[1] <= 20.0 && b[2] >= 26.5 && b[3] >= 53.0);
+        assert!(b[2] < 60.0 && b[3] < 120.0);
     }
 }
