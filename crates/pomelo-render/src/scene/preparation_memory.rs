@@ -5,6 +5,10 @@ use pomelo_core::memory::{MemoryBudget, MemoryReservation};
 pub struct PreparationMemory {
     budget: MemoryBudget,
     system: sysinfo::System,
+    /// Set when the last telemetry refresh reported less reclaimable memory than
+    /// [`pressure_floor`], so limit failures are reported as memory pressure
+    /// rather than as an oversized board.
+    under_pressure: bool,
 }
 
 /// Geometry whose reservation follows its allocation through every Arc owner.
@@ -40,20 +44,64 @@ impl sealed::Sealed for crate::drills::PreparedDrills {
 }
 impl PreparedGeometry for crate::drills::PreparedDrills {}
 
+const PRESSURE_FLOOR_CAP: u64 = 512 * 1024 * 1024;
+
+/// Smallest amount of memory considered "reasonably available": an eighth of
+/// physical RAM, capped at 512 MiB.
+fn pressure_floor(total: u64) -> u64 {
+    (total / 8).min(PRESSURE_FLOOR_CAP)
+}
+
+/// Effective available memory plus whether telemetry reported memory pressure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AvailableMemory {
+    pub bytes: u64,
+    pub under_pressure: bool,
+}
+
 // `sysinfo 0.31` on macOS subtracts `compressor_page_count` from `free + inactive + purgeable`,
 // under-reporting available RAM by several GiB. `total - used` equals `free + inactive` (true
-// immediately reclaimable memory).
+// immediately reclaimable memory) on most systems, but when the compressor holds more pages than
+// are reclaimable both values saturate to 0 even though macOS can still decompress/swap to
+// satisfy small allocations. Keep a nonzero floor there so a heavily compressed (but healthy)
+// system does not collapse the geometry budget to 0 B.
+fn resolve_available_memory(
+    total: u64,
+    available: u64,
+    used: u64,
+    apply_floor: bool,
+) -> AvailableMemory {
+    let reported = if apply_floor {
+        available.max(total.saturating_sub(used))
+    } else {
+        available
+    }
+    .min(total);
+    let floor = pressure_floor(total);
+    let under_pressure = total != 0 && reported < floor;
+    let bytes = if apply_floor {
+        reported.max(floor)
+    } else {
+        reported
+    };
+    AvailableMemory {
+        bytes,
+        under_pressure,
+    }
+}
+
+pub(crate) fn available_memory(system: &sysinfo::System) -> AvailableMemory {
+    resolve_available_memory(
+        system.total_memory(),
+        system.available_memory(),
+        system.used_memory(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+#[cfg(any(test, feature = "native-gpu"))]
 pub(crate) fn effective_available_memory(system: &sysinfo::System) -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        system
-            .available_memory()
-            .max(system.total_memory().saturating_sub(system.used_memory()))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        system.available_memory()
-    }
+    available_memory(system).bytes
 }
 
 // Leave half the physical memory outside this managed pool and a quarter of
@@ -89,13 +137,7 @@ impl PreparationMemory {
     ) -> Result<super::board3d::PreparedBoard3d, super::solid::SolidPrepareError> {
         use super::{board3d::PreparedBoard3d, solid::SolidPrepareError};
         use pomelo_core::geometry3d::solid::{SolidError, SolidLimits};
-        self.system.refresh_memory();
-        self.budget.set_limit(adaptive_limit(
-            self.budget.used(),
-            self.system.total_memory(),
-            effective_available_memory(&self.system),
-        ));
-        let allowance = self.budget.available();
+        let allowance = self.refresh_available();
         let error = |e: pomelo_core::memory::MemoryLimit| {
             SolidPrepareError::Scene(SolidError::Limit {
                 resource: "shared preparation bytes",
@@ -172,17 +214,25 @@ impl PreparationMemory {
         Self {
             budget,
             system: sysinfo::System::new(),
+            under_pressure: false,
         }
     }
 
     pub fn refresh_available(&mut self) -> usize {
         self.system.refresh_memory();
+        let available = available_memory(&self.system);
+        self.under_pressure = available.under_pressure;
         self.budget.set_limit(adaptive_limit(
             self.budget.used(),
             self.system.total_memory(),
-            effective_available_memory(&self.system),
+            available.bytes,
         ));
         self.budget.available()
+    }
+
+    /// Whether the last [`Self::refresh_available`] observed system memory pressure.
+    pub fn under_pressure(&self) -> bool {
+        self.under_pressure
     }
 
     pub fn prepare<T: PreparedGeometry>(
@@ -213,22 +263,30 @@ impl PreparationMemory {
         allocation_bytes: impl FnOnce(&T) -> usize,
     ) -> Result<T, PrepareError> {
         let allowance = self.budget.available().min(max_bytes);
+        let under_pressure = self.under_pressure;
+        let limit_error = move |actual: usize, limit: usize| {
+            if under_pressure {
+                PrepareError::MemoryPressure {
+                    actual,
+                    available: limit,
+                }
+            } else {
+                PrepareError::Limit { actual, limit }
+            }
+        };
         // Hold the grant through construction, including temporary allocations.
         // A failed/cancelled builder automatically returns its whole grant.
-        let mut reservation =
-            self.budget
-                .reserve(allowance)
-                .map_err(|error| PrepareError::Limit {
-                    actual: error.actual,
-                    limit: error.limit,
-                })?;
-        let mut prepared = build(allowance)?;
+        let mut reservation = self
+            .budget
+            .reserve(allowance)
+            .map_err(|error| limit_error(error.actual, error.limit))?;
+        let mut prepared = build(allowance).map_err(|error| match error {
+            PrepareError::Limit { actual, limit } => limit_error(actual, limit),
+            other => other,
+        })?;
         reservation
             .resize(allocation_bytes(&prepared))
-            .map_err(|error| PrepareError::Limit {
-                actual: error.actual,
-                limit: error.limit,
-            })?;
+            .map_err(|error| limit_error(error.actual, error.limit))?;
         prepared.attach_reservation(reservation);
         Ok(prepared)
     }
@@ -266,7 +324,66 @@ mod tests {
         system.refresh_memory();
         let avail = effective_available_memory(&system);
         assert!(avail <= system.total_memory());
-        assert!(avail >= system.available_memory());
+        assert!(avail >= system.available_memory().min(system.total_memory()));
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn macos_compressor_saturation_keeps_a_nonzero_budget() {
+        // sysinfo reports available = 0 and used = total when compressed pages exceed
+        // free + inactive + purgeable (16 GiB machine, ~6 GiB compressed).
+        let memory = resolve_available_memory(16 * GIB, 0, 16 * GIB, true);
+        assert_eq!(memory.bytes, 512 * 1024 * 1024);
+        assert!(memory.under_pressure);
+        let limit = adaptive_limit(0, 16 * GIB, memory.bytes);
+        assert!(limit >= 14_486_144, "small boards must still fit: {limit}");
+
+        // Small machines get an eighth of RAM rather than the 512 MiB cap.
+        assert_eq!(
+            resolve_available_memory(2 * GIB, 0, 2 * GIB, true).bytes,
+            GIB / 4
+        );
+        // Healthy telemetry is passed through unchanged.
+        let healthy = resolve_available_memory(16 * GIB, 3 * GIB, 10 * GIB, true);
+        assert_eq!(healthy.bytes, 6 * GIB);
+        assert!(!healthy.under_pressure);
+    }
+
+    #[test]
+    fn other_platforms_report_pressure_without_inflating_telemetry() {
+        let memory = resolve_available_memory(16 * GIB, 0, 16 * GIB, false);
+        assert_eq!(memory.bytes, 0);
+        assert!(memory.under_pressure);
+        // Missing telemetry is handled by adaptive_limit's fallback, not as pressure.
+        assert!(!resolve_available_memory(0, 0, 0, false).under_pressure);
+    }
+
+    #[test]
+    fn limit_failures_under_memory_pressure_are_reported_as_pressure() {
+        let budget = MemoryBudget::new(0);
+        let mut controller = PreparationMemory::new(budget);
+        controller.under_pressure = true;
+        let error = controller
+            .prepare_reserved::<Allocation>(
+                |allowance| {
+                    Err(PrepareError::Limit {
+                        actual: 14_486_144,
+                        limit: allowance,
+                    })
+                },
+                |value| value.bytes,
+            )
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error,
+            PrepareError::MemoryPressure {
+                actual: 14_486_144,
+                available: 0
+            }
+        ));
+        assert_eq!(&*error.diagnostic().code, "RENDER_PREPARE_MEMORY_PRESSURE");
     }
 
     #[test]

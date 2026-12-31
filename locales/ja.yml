@@ -283,6 +283,7 @@ render.viewport.pending: "基板の形状データを読み込みました。GPU
 import.cancel: "インポートをキャンセル"
 render.prepare.invalid: "オブジェクト %{object} の描画形状を準備できません。"
 render.prepare.allocation: "描画データを準備するメモリが不足しています。他の基板を閉じて再試行してください。"
+render.prepare.memory_pressure: "システムのメモリが逼迫しています。描画データに %{actual} B が必要ですが、確保できるのは %{available} B だけです。他のアプリケーションや基板を閉じて再試行してください。"
 render.trace.scope: "配線、基板外形、銅箔、パッド、ドリルのプレビューです。バックドリル表示と文字はまだ表示されません。"
 render.trace.upload: "基板形状を転送中：%{completed} / %{total} バイト"
 app.startup.invalid_option: "不明または重複した起動オプション：%{option}。"

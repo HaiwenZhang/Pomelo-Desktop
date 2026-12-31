@@ -186,7 +186,7 @@ pub(crate) fn prepare_document(input: DocumentPreparation) -> Result<PreparedDoc
         let scene = &board.scene;
         let cancel = &cancellation;
         let font_cfg = source_font.clone();
-        std::thread::scope(|scope| {
+        Some(std::thread::scope(|scope| {
             let b1 = preparation_budget.clone();
             let lane_tracks = scope.spawn(move || -> Result<_, LoadError> {
                 let mut mem = crate::services::preparation_memory::PreparationMemory::new(b1);
@@ -371,14 +371,12 @@ pub(crate) fn prepare_document(input: DocumentPreparation) -> Result<PreparedDoc
                 .join()
                 .map_err(|_| LoadError::Prepare(pomelo_render::tracks::PrepareError::Allocation))?;
             Ok::<_, LoadError>((r1?, r2?, r3?, r4?, r5?))
-        })
+        }))
     } else {
-        Err(LoadError::Prepare(
-            pomelo_render::tracks::PrepareError::Limit {
-                actual: 0,
-                limit: 0,
-            },
-        ))
+        // Too little headroom (or a single core) to split into parallel lanes. This is not a
+        // budget failure: the serial path below reserves the full allowance and reports the real
+        // outcome (success, a genuine geometry limit, or system memory pressure).
+        None
     };
 
     let (
@@ -394,8 +392,8 @@ pub(crate) fn prepare_document(input: DocumentPreparation) -> Result<PreparedDoc
         },
         (search, base_picking),
     ) = match parallel_result {
-        Ok(tuple) => tuple,
-        Err(LoadError::Prepare(pomelo_render::tracks::PrepareError::Limit { .. })) => {
+        Some(Ok(tuple)) => tuple,
+        None | Some(Err(LoadError::Prepare(pomelo_render::tracks::PrepareError::Limit { .. }))) => {
             // Fall back to full-allowance serial preparation if a skewed stage outgrew its share.
             let tracks = preparation_memory.prepare(
                 |bytes| {
@@ -537,7 +535,7 @@ pub(crate) fn prepare_document(input: DocumentPreparation) -> Result<PreparedDoc
                 (search, base_picking),
             )
         }
-        Err(other) => return Err(other),
+        Some(Err(other)) => return Err(other),
     };
     begin_stage(ImportStage::BuildingPicking)?;
     let mut pick_quads = Vec::new();

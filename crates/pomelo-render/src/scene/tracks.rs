@@ -72,6 +72,10 @@ pub enum PrepareError {
     Cancelled,
     #[error("RENDER_PREPARE_LIMIT actual={actual} limit={limit}")]
     Limit { actual: usize, limit: usize },
+    /// The system reported too little reclaimable memory to grant the request;
+    /// distinct from [`Self::Limit`], which means the board exceeded a healthy budget.
+    #[error("RENDER_PREPARE_MEMORY_PRESSURE actual={actual} available={available}")]
+    MemoryPressure { actual: usize, available: usize },
     #[error("RENDER_PREPARE_COUNT_LIMIT actual={actual} limit={limit}")]
     CountLimit { actual: usize, limit: usize },
     #[error("RENDER_PREPARE_INVALID object={0:?}")]
@@ -100,6 +104,17 @@ impl PrepareError {
                     .message
                     .arg("actual", *actual)
                     .arg("limit", *limit);
+                diagnostic
+            }
+            Self::MemoryPressure { actual, available } => {
+                let mut diagnostic = Diagnostic::error(
+                    "RENDER_PREPARE_MEMORY_PRESSURE",
+                    MessageKey::RenderMemoryPressure,
+                );
+                diagnostic.message = diagnostic
+                    .message
+                    .arg("actual", *actual)
+                    .arg("available", *available);
                 diagnostic
             }
             Self::Invalid(id) => {

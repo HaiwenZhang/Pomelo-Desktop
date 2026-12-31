@@ -285,6 +285,7 @@ render.viewport.pending: "Board geometry is ready. The GPU viewport is under dev
 import.cancel: "Cancel import"
 render.prepare.invalid: "Cannot prepare geometry for object %{object}."
 render.prepare.allocation: "Not enough memory to prepare rendering data. Close other boards and try again."
+render.prepare.memory_pressure: "System memory is under pressure: rendering data needs %{actual} B but only %{available} B can be reserved. Close other applications or boards and try again."
 render.trace.scope: "Trace, outline, copper, pads and drill preview. Backdrill overlays and text are not displayed yet."
 render.trace.upload: "Uploading board geometry: %{completed} / %{total} bytes"
 app.startup.invalid_option: "Unknown or repeated startup option: %{option}."
