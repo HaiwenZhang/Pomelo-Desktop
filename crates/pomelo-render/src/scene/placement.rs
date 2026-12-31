@@ -6,11 +6,32 @@ use crate::{
 use pomelo_core::{
     copper::{CopperMesh, MeshLimits},
     geometry::flatten_path,
+    memory::MemoryReservation,
     model::{BoardScene, NetId, Zone, ZoneKind},
     task::CancellationToken,
 };
 pub fn prepare(
     scene: &BoardScene,
+    limits: CopperLimits,
+    cancel: &CancellationToken,
+) -> Result<PreparedCopper, PrepareError> {
+    prepare_impl(scene, None, limits, cancel)
+}
+
+/// Incrementally grow `reservation` as each component body region is triangulated, avoiding any
+/// upfront whole-pool lock while keeping intermediate meshes accounted against the shared budget.
+pub fn prepare_reserved(
+    scene: &BoardScene,
+    reservation: &mut MemoryReservation,
+    limits: CopperLimits,
+    cancel: &CancellationToken,
+) -> Result<PreparedCopper, PrepareError> {
+    prepare_impl(scene, Some(reservation), limits, cancel)
+}
+
+fn prepare_impl(
+    scene: &BoardScene,
+    mut reservation: Option<&mut MemoryReservation>,
     limits: CopperLimits,
     cancel: &CancellationToken,
 ) -> Result<PreparedCopper, PrepareError> {
@@ -61,12 +82,19 @@ pub fn prepare(
                 pomelo_core::copper::MeshError::Allocation => PrepareError::Allocation,
                 _ => PrepareError::Invalid(component.id),
             })?;
-            retained = retained.saturating_add(mesh.allocation_bytes());
+            let mesh_bytes = mesh.allocation_bytes();
+            retained = retained.saturating_add(mesh_bytes);
             if retained > limits.max_bytes {
                 return Err(PrepareError::Limit {
                     actual: retained,
                     limit: limits.max_bytes,
                 });
+            }
+            if let Some(res) = reservation.as_deref_mut() {
+                res.grow(mesh_bytes).map_err(|e| PrepareError::Limit {
+                    actual: e.actual,
+                    limit: e.limit,
+                })?;
             }
             zones.push(Zone {
                 id: component.id,
@@ -78,5 +106,19 @@ pub fn prepare(
             });
         }
     }
-    PreparedCopper::build(&zones, limits, cancel)
+    let output_limits = CopperLimits {
+        max_bytes: limits.max_bytes.saturating_sub(retained),
+        ..limits
+    };
+    if let Some(res) = reservation {
+        let output_estimate = zones
+            .len()
+            .saturating_mul(size_of::<crate::copper::CopperBatch>())
+            + retained;
+        res.grow(output_estimate).map_err(|e| PrepareError::Limit {
+            actual: e.actual,
+            limit: e.limit,
+        })?;
+    }
+    PreparedCopper::build(&zones, output_limits, cancel)
 }

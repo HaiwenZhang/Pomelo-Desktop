@@ -1,14 +1,14 @@
-//! Adaptive shared CPU allowances for native geometry preparation.
+//! Unified shared CPU allowances and incremental reservations for geometry preparation.
 use crate::tracks::PrepareError;
-use pomelo_core::memory::{MemoryBudget, MemoryReservation};
+use pomelo_core::memory::{
+    MemoryBudget, MemoryPressure, MemoryReservation, SystemMemorySampler, SystemMemorySnapshot,
+};
 
 pub struct PreparationMemory {
     budget: MemoryBudget,
-    system: sysinfo::System,
-    /// Set when the last telemetry refresh reported less reclaimable memory than
-    /// [`pressure_floor`], so limit failures are reported as memory pressure
-    /// rather than as an oversized board.
-    under_pressure: bool,
+    /// Lazily initialized only on the coordinator that refreshes OS telemetry; worker clones
+    /// operating on a shared `MemoryBudget` pay zero `sysinfo` allocation overhead.
+    sampler: Option<SystemMemorySampler>,
 }
 
 /// Geometry whose reservation follows its allocation through every Arc owner.
@@ -44,81 +44,57 @@ impl sealed::Sealed for crate::drills::PreparedDrills {
 }
 impl PreparedGeometry for crate::drills::PreparedDrills {}
 
-const PRESSURE_FLOOR_CAP: u64 = 512 * 1024 * 1024;
-
-/// Smallest amount of memory considered "reasonably available": an eighth of
-/// physical RAM, capped at 512 MiB.
-fn pressure_floor(total: u64) -> u64 {
-    (total / 8).min(PRESSURE_FLOOR_CAP)
-}
-
-/// Effective available memory plus whether telemetry reported memory pressure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AvailableMemory {
-    pub bytes: u64,
-    pub under_pressure: bool,
-}
-
-// `sysinfo 0.31` on macOS subtracts `compressor_page_count` from `free + inactive + purgeable`,
-// under-reporting available RAM by several GiB. `total - used` equals `free + inactive` (true
-// immediately reclaimable memory) on most systems, but when the compressor holds more pages than
-// are reclaimable both values saturate to 0 even though macOS can still decompress/swap to
-// satisfy small allocations. Keep a nonzero floor there so a heavily compressed (but healthy)
-// system does not collapse the geometry budget to 0 B.
-fn resolve_available_memory(
-    total: u64,
-    available: u64,
-    used: u64,
-    apply_floor: bool,
-) -> AvailableMemory {
-    let reported = if apply_floor {
-        available.max(total.saturating_sub(used))
-    } else {
-        available
-    }
-    .min(total);
-    let floor = pressure_floor(total);
-    let under_pressure = total != 0 && reported < floor;
-    let bytes = if apply_floor {
-        reported.max(floor)
-    } else {
-        reported
-    };
-    AvailableMemory {
-        bytes,
-        under_pressure,
-    }
-}
-
-pub(crate) fn available_memory(system: &sysinfo::System) -> AvailableMemory {
-    resolve_available_memory(
-        system.total_memory(),
-        system.available_memory(),
-        system.used_memory(),
-        cfg!(target_os = "macos"),
-    )
-}
-
-#[cfg(any(test, feature = "native-gpu"))]
-pub(crate) fn effective_available_memory(system: &sysinfo::System) -> u64 {
-    available_memory(system).bytes
-}
-
-// Leave half the physical memory outside this managed pool and a quarter of
-// currently available memory for untracked application/OS work. Missing resource
-// telemetry retains a bounded fallback rather than treating zero as infinite RAM.
-fn adaptive_limit(used: usize, total: u64, available: u64) -> usize {
-    if total == 0 {
-        return used
-            .saturating_add(512 * 1024 * 1024)
-            .min(2 * 1024 * 1024 * 1024);
-    }
-    let total = usize::try_from(total).unwrap_or(usize::MAX);
-    let available = usize::try_from(available).unwrap_or(usize::MAX).min(total);
-    (total / 2).min(used.saturating_add(available - available / 4))
-}
-
 impl PreparationMemory {
+    pub fn new(budget: MemoryBudget) -> Self {
+        Self {
+            budget,
+            sampler: None,
+        }
+    }
+
+    /// Refresh cross-platform capacity ceilings and native OS pressure signals on the shared
+    /// [`MemoryBudget`], returning the evaluated snapshot.
+    pub fn refresh_system(&mut self) -> SystemMemorySnapshot {
+        let sampler = self.sampler.get_or_insert_with(SystemMemorySampler::new);
+        let snapshot = sampler.sample(self.budget.used());
+        self.budget.apply_snapshot(snapshot);
+        snapshot
+    }
+
+    /// Refresh system telemetry and return remaining unreserved bytes in the shared budget.
+    pub fn refresh_available(&mut self) -> usize {
+        self.refresh_system();
+        self.budget.available()
+    }
+
+    pub fn pressure(&self) -> MemoryPressure {
+        self.budget.pressure()
+    }
+
+    pub fn constrained_by_pressure(&self) -> bool {
+        self.budget.constrained_by_pressure()
+    }
+
+    fn map_limit_error(&self, used_before: usize, actual: usize, limit: usize) -> PrepareError {
+        if self.budget.constrained_by_pressure() {
+            // `MemoryLimit::actual` is `used_before + requested`; strip `used_before` when
+            // `actual` came from `MemoryBudget` so the diagnostic reports what this stage needed
+            // versus how much headroom remained.
+            let needed = if limit == self.budget.limit() && actual > used_before {
+                actual - used_before
+            } else {
+                actual
+            };
+            let available = limit.saturating_sub(used_before);
+            PrepareError::MemoryPressure {
+                actual: needed,
+                available,
+            }
+        } else {
+            PrepareError::Limit { actual, limit }
+        }
+    }
+
     pub fn prepare_board3d(
         &mut self,
         board: &pomelo_core::model::BoardScene,
@@ -145,7 +121,7 @@ impl PreparationMemory {
                 limit: e.limit,
             })
         };
-        let mut reservation = self.budget.reserve(allowance).map_err(error)?;
+        let mut reservation = MemoryReservation::empty(&self.budget);
         let limits = SolidLimits {
             max_allocation_bytes: allowance,
             ..Default::default()
@@ -178,6 +154,7 @@ impl PreparationMemory {
             crate::tracks::PreparedTracks::allocation_bytes,
         )
     }
+
     pub fn prepare_copper(
         &mut self,
         build: impl FnOnce(
@@ -196,6 +173,7 @@ impl PreparationMemory {
             crate::copper::PreparedCopper::allocation_bytes,
         )
     }
+
     pub fn prepare_pads(
         &mut self,
         build: impl FnOnce(crate::pads::PadLimits) -> Result<crate::pads::PreparedPads, PrepareError>,
@@ -210,30 +188,6 @@ impl PreparationMemory {
             crate::pads::PreparedPads::allocation_bytes,
         )
     }
-    pub fn new(budget: MemoryBudget) -> Self {
-        Self {
-            budget,
-            system: sysinfo::System::new(),
-            under_pressure: false,
-        }
-    }
-
-    pub fn refresh_available(&mut self) -> usize {
-        self.system.refresh_memory();
-        let available = available_memory(&self.system);
-        self.under_pressure = available.under_pressure;
-        self.budget.set_limit(adaptive_limit(
-            self.budget.used(),
-            self.system.total_memory(),
-            available.bytes,
-        ));
-        self.budget.available()
-    }
-
-    /// Whether the last [`Self::refresh_available`] observed system memory pressure.
-    pub fn under_pressure(&self) -> bool {
-        self.under_pressure
-    }
 
     pub fn prepare<T: PreparedGeometry>(
         &mut self,
@@ -242,6 +196,50 @@ impl PreparationMemory {
     ) -> Result<T, PrepareError> {
         let allowance = self.refresh_available();
         self.prepare_bounded(allowance, build, allocation_bytes)
+    }
+
+    /// Prepare geometry against the shared `MemoryBudget` using an upfront stage estimate or
+    /// incremental [`MemoryReservation::grow`] calls inside `build`, rather than locking out 100%
+    /// of remaining pool capacity.
+    ///
+    /// Sibling worker threads share the full pool without artificial `1/3` lane caps, so skewed
+    /// large boards (e.g. 85% copper, 10% pads, 5% tracks) succeed in a single parallel pass while
+    /// preserving a strict global byte ceiling.
+    pub fn prepare_stage<T: PreparedGeometry>(
+        &self,
+        estimated_bytes: usize,
+        build: impl FnOnce(&mut MemoryReservation, usize) -> Result<T, PrepareError>,
+        allocation_bytes: impl FnOnce(&T) -> usize,
+    ) -> Result<T, PrepareError> {
+        let used_before = self.budget.used();
+        let mut reservation = self
+            .budget
+            .reserve(estimated_bytes)
+            .map_err(|e| self.map_limit_error(used_before, e.actual, e.limit))?;
+        let stage_ceiling = reservation.bytes().saturating_add(self.budget.available());
+        let mut prepared = build(&mut reservation, stage_ceiling).map_err(|error| match error {
+            PrepareError::Limit { actual, limit } => {
+                if self.budget.constrained_by_pressure() {
+                    PrepareError::MemoryPressure {
+                        actual,
+                        available: limit,
+                    }
+                } else {
+                    let other_used = self.budget.limit().saturating_sub(limit);
+                    PrepareError::Limit {
+                        actual: other_used.saturating_add(actual),
+                        limit: self.budget.limit(),
+                    }
+                }
+            }
+            other => other,
+        })?;
+        let used_for_resize = self.budget.used().saturating_sub(reservation.bytes());
+        reservation
+            .resize(allocation_bytes(&prepared))
+            .map_err(|e| self.map_limit_error(used_for_resize, e.actual, e.limit))?;
+        prepared.attach_reservation(reservation);
+        Ok(prepared)
     }
 
     #[cfg(test)]
@@ -254,39 +252,37 @@ impl PreparationMemory {
         self.prepare_bounded(allowance, build, allocation_bytes)
     }
 
-    /// Build geometry under an explicit ceiling (e.g., a disjoint parallel share)
-    /// without starving sibling threads sharing the same `MemoryBudget`.
+    /// Build geometry under an explicit ceiling while holding that ceiling's grant through
+    /// construction, resizing down to retained bytes upon completion.
     pub fn prepare_bounded<T: PreparedGeometry>(
         &mut self,
         max_bytes: usize,
         build: impl FnOnce(usize) -> Result<T, PrepareError>,
         allocation_bytes: impl FnOnce(&T) -> usize,
     ) -> Result<T, PrepareError> {
+        let used_before = self.budget.used();
         let allowance = self.budget.available().min(max_bytes);
-        let under_pressure = self.under_pressure;
-        let limit_error = move |actual: usize, limit: usize| {
-            if under_pressure {
-                PrepareError::MemoryPressure {
-                    actual,
-                    available: limit,
-                }
-            } else {
-                PrepareError::Limit { actual, limit }
-            }
-        };
-        // Hold the grant through construction, including temporary allocations.
-        // A failed/cancelled builder automatically returns its whole grant.
         let mut reservation = self
             .budget
             .reserve(allowance)
-            .map_err(|error| limit_error(error.actual, error.limit))?;
+            .map_err(|e| self.map_limit_error(used_before, e.actual, e.limit))?;
         let mut prepared = build(allowance).map_err(|error| match error {
-            PrepareError::Limit { actual, limit } => limit_error(actual, limit),
+            PrepareError::Limit { actual, limit } => {
+                if self.budget.constrained_by_pressure() {
+                    PrepareError::MemoryPressure {
+                        actual,
+                        available: limit,
+                    }
+                } else {
+                    PrepareError::Limit { actual, limit }
+                }
+            }
             other => other,
         })?;
+        let used_for_resize = self.budget.used().saturating_sub(reservation.bytes());
         reservation
             .resize(allocation_bytes(&prepared))
-            .map_err(|error| limit_error(error.actual, error.limit))?;
+            .map_err(|e| self.map_limit_error(used_for_resize, e.actual, e.limit))?;
         prepared.attach_reservation(reservation);
         Ok(prepared)
     }
@@ -295,7 +291,8 @@ impl PreparationMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
+
     struct Allocation {
         bytes: usize,
         memory_reservation: Option<MemoryReservation>,
@@ -309,64 +306,73 @@ mod tests {
         }
     }
     tracked_geometry!(Allocation);
+
     #[test]
-    fn resource_allowance_grows_with_headroom_and_shrinks_under_pressure() {
-        assert_eq!(adaptive_limit(100, 1000, 800), 500);
-        assert_eq!(adaptive_limit(100, 1000, 200), 250);
-        assert_eq!(adaptive_limit(400, 1000, 0), 400);
-        assert_eq!(adaptive_limit(600, 1000, 100), 500);
-        assert!(adaptive_limit(0, 0, 0) <= 2 * 1024 * 1024 * 1024);
+    fn skewed_parallel_lanes_share_one_pool_without_artificial_third_caps() {
+        // 1000 B total pool: simultaneous peak estimates are 90 B (tracks) + 760 B (copper, 76% >
+        // old 1/3 lane cap of 333 B!) + 150 B (pads) = 1000 B, shrinking to 80 + 750 + 150 = 980 B.
+        let budget = MemoryBudget::new(1000);
+        let barrier = Barrier::new(3);
+        let (tracks, copper, pads) = std::thread::scope(|scope| {
+            let b1 = budget.clone();
+            let sync = &barrier;
+            let t1 = scope.spawn(move || {
+                let mem = PreparationMemory::new(b1);
+                sync.wait();
+                mem.prepare_stage(90, |_, _| Ok(Allocation::new(80)), |a| a.bytes)
+                    .unwrap()
+            });
+            let b2 = budget.clone();
+            let t2 = scope.spawn(move || {
+                let mem = PreparationMemory::new(b2);
+                sync.wait();
+                mem.prepare_stage(760, |_, _| Ok(Allocation::new(750)), |a| a.bytes)
+                    .unwrap()
+            });
+            let b3 = budget.clone();
+            let t3 = scope.spawn(move || {
+                let mem = PreparationMemory::new(b3);
+                sync.wait();
+                mem.prepare_stage(
+                    0,
+                    |res, _| {
+                        res.grow(150).map_err(|e| PrepareError::Limit {
+                            actual: e.actual,
+                            limit: e.limit,
+                        })?;
+                        Ok(Allocation::new(150))
+                    },
+                    |a| a.bytes,
+                )
+                .unwrap()
+            });
+            (t1.join().unwrap(), t2.join().unwrap(), t3.join().unwrap())
+        });
+        assert_eq!(budget.used(), 80 + 750 + 150);
+        // Any additional overdraw beyond 1000 B is strictly rejected.
+        let extra = PreparationMemory::new(budget.clone());
+        assert!(matches!(
+            extra.prepare_stage::<Allocation>(30, |_, _| Ok(Allocation::new(30)), |a| a.bytes),
+            Err(PrepareError::Limit {
+                actual: 1010,
+                limit: 1000
+            })
+        ));
+        drop((tracks, copper, pads));
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
-    fn effective_available_memory_is_bounded_by_total_ram() {
-        let mut system = sysinfo::System::new();
-        system.refresh_memory();
-        let avail = effective_available_memory(&system);
-        assert!(avail <= system.total_memory());
-        assert!(avail >= system.available_memory().min(system.total_memory()));
-    }
-
-    const GIB: u64 = 1024 * 1024 * 1024;
-
-    #[test]
-    fn macos_compressor_saturation_keeps_a_nonzero_budget() {
-        // sysinfo reports available = 0 and used = total when compressed pages exceed
-        // free + inactive + purgeable (16 GiB machine, ~6 GiB compressed).
-        let memory = resolve_available_memory(16 * GIB, 0, 16 * GIB, true);
-        assert_eq!(memory.bytes, 512 * 1024 * 1024);
-        assert!(memory.under_pressure);
-        let limit = adaptive_limit(0, 16 * GIB, memory.bytes);
-        assert!(limit >= 14_486_144, "small boards must still fit: {limit}");
-
-        // Small machines get an eighth of RAM rather than the 512 MiB cap.
-        assert_eq!(
-            resolve_available_memory(2 * GIB, 0, 2 * GIB, true).bytes,
-            GIB / 4
-        );
-        // Healthy telemetry is passed through unchanged.
-        let healthy = resolve_available_memory(16 * GIB, 3 * GIB, 10 * GIB, true);
-        assert_eq!(healthy.bytes, 6 * GIB);
-        assert!(!healthy.under_pressure);
-    }
-
-    #[test]
-    fn other_platforms_report_pressure_without_inflating_telemetry() {
-        let memory = resolve_available_memory(16 * GIB, 0, 16 * GIB, false);
-        assert_eq!(memory.bytes, 0);
-        assert!(memory.under_pressure);
-        // Missing telemetry is handled by adaptive_limit's fallback, not as pressure.
-        assert!(!resolve_available_memory(0, 0, 0, false).under_pressure);
-    }
-
-    #[test]
-    fn limit_failures_under_memory_pressure_are_reported_as_pressure() {
+    fn pressure_state_propagates_across_cloned_worker_budgets() {
         let budget = MemoryBudget::new(0);
-        let mut controller = PreparationMemory::new(budget);
-        controller.under_pressure = true;
-        let error = controller
-            .prepare_reserved::<Allocation>(
-                |allowance| {
+        budget.set_constrained_by_pressure(true);
+        // Simulate a worker thread constructing its own `PreparationMemory` from a cloned budget.
+        let worker_budget = budget.clone();
+        let error = std::thread::spawn(move || {
+            let mem = PreparationMemory::new(worker_budget);
+            mem.prepare_stage::<Allocation>(
+                14_486_144,
+                |_, allowance| {
                     Err(PrepareError::Limit {
                         actual: 14_486_144,
                         limit: allowance,
@@ -375,7 +381,10 @@ mod tests {
                 |value| value.bytes,
             )
             .err()
-            .unwrap();
+            .unwrap()
+        })
+        .join()
+        .unwrap();
         assert!(matches!(
             error,
             PrepareError::MemoryPressure {
@@ -384,6 +393,28 @@ mod tests {
             }
         ));
         assert_eq!(&*error.diagnostic().code, "RENDER_PREPARE_MEMORY_PRESSURE");
+    }
+
+    #[test]
+    fn unconstrained_budget_overflow_still_reports_geometry_limit() {
+        let budget = MemoryBudget::new(10_000_000);
+        let mem = PreparationMemory::new(budget);
+        let error = mem
+            .prepare_stage::<Allocation>(
+                14_486_144,
+                |_, _| Ok(Allocation::new(14_486_144)),
+                |a| a.bytes,
+            )
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error,
+            PrepareError::Limit {
+                actual: 14_486_144,
+                limit: 10_000_000
+            }
+        ));
+        assert_eq!(&*error.diagnostic().code, "RENDER_PREPARE_LIMIT");
     }
 
     #[test]

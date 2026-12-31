@@ -1,40 +1,30 @@
 //! Residency accounting shared by cache decisions and the native buffer owner.
+use pomelo_core::memory::SystemMemorySampler;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-fn memory_sampler() -> &'static Mutex<sysinfo::System> {
-    static MEMORY: OnceLock<Mutex<sysinfo::System>> = OnceLock::new();
-    MEMORY.get_or_init(|| Mutex::new(sysinfo::System::new()))
+fn memory_sampler() -> &'static Mutex<SystemMemorySampler> {
+    static MEMORY: OnceLock<Mutex<SystemMemorySampler>> = OnceLock::new();
+    MEMORY.get_or_init(|| Mutex::new(SystemMemorySampler::new()))
 }
 pub(super) fn system_memory() -> (u64, u64) {
-    let mut system = memory_sampler().lock().unwrap_or_else(|p| p.into_inner());
-    system.refresh_memory();
-    (
-        system.total_memory(),
-        crate::preparation_memory::effective_available_memory(&system),
-    )
-}
-fn upload_headroom(total: u64, available: u64) -> usize {
-    if total == 0 && available == 0 {
-        256 * 1024 * 1024
-    } else {
-        usize::try_from(available / 2).unwrap_or(usize::MAX)
-    }
+    let mut sampler = memory_sampler().lock().unwrap_or_else(|p| p.into_inner());
+    let snap = sampler.sample(0);
+    (snap.effective_total, snap.cache_headroom)
 }
 /// Keep the process-wide sampling lock through allocation, so windows cannot reuse a stale grant.
 pub(super) fn upload_memory(
     bytes: usize,
-) -> Result<MutexGuard<'static, sysinfo::System>, pomelo_core::memory::MemoryLimit> {
-    let mut system = memory_sampler().lock().unwrap_or_else(|p| p.into_inner());
-    system.refresh_memory();
-    let available = crate::preparation_memory::effective_available_memory(&system);
-    let limit = upload_headroom(system.total_memory(), available);
+) -> Result<MutexGuard<'static, SystemMemorySampler>, pomelo_core::memory::MemoryLimit> {
+    let mut sampler = memory_sampler().lock().unwrap_or_else(|p| p.into_inner());
+    let snap = sampler.sample(0);
+    let limit = snap.upload_ceiling;
     if bytes > limit {
         return Err(pomelo_core::memory::MemoryLimit {
             actual: bytes,
             limit,
         });
     }
-    Ok(system)
+    Ok(sampler)
 }
 pub(super) struct GeometryCache {
     meshes: Vec<Mesh>,
@@ -221,10 +211,8 @@ mod tests {
         assert!(memory_sampler().try_lock().is_err());
         drop(grant);
         assert!(upload_memory(0).is_ok());
-        let _ = system_memory();
-        assert_eq!(upload_headroom(16 * 1024, 4 * 1024), 2 * 1024);
-        assert_eq!(upload_headroom(16 * 1024, 0), 0);
-        assert!(upload_headroom(0, 0) > 0);
+        let (total, headroom) = system_memory();
+        assert!(total == 0 || headroom <= total);
     }
     #[test]
     fn pressure_evicts_oldest_hidden_pages_and_keeps_shared_visible_geometry() {

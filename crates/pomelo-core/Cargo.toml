@@ -17,11 +17,21 @@ icu_collator.workspace = true
 icu_locale_core.workspace = true
 icu_provider_blob.workspace = true
 icu_provider.workspace = true
+sysinfo.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
 
 [dev-dependencies]
 serde-saphyr.workspace = true
 serde_json.workspace = true
 syn.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
