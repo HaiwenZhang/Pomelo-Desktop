@@ -164,6 +164,19 @@ impl PreparedCopper {
     pub fn upload_bytes(&self) -> usize {
         self.vertex_count() * size_of::<CopperVertex>() + self.index_count() * size_of::<u32>()
     }
+
+    /// Estimated metadata reservation for source-backed [`Self::build_scene`] (zero vertex copy).
+    pub fn estimate_scene_bytes(scene: &pomelo_core::model::BoardScene) -> usize {
+        let holes = scene.zones.iter().fold(0usize, |acc, z| {
+            acc.saturating_add(z.mesh.ring_bounds.len().saturating_sub(1))
+        });
+        scene
+            .zones
+            .len()
+            .saturating_mul(size_of::<CopperBatch>())
+            .saturating_add(source::metadata_bytes(scene.zones.len()))
+            .saturating_add(holes.saturating_mul(size_of::<FilterHole>()))
+    }
     pub fn build(
         zones: &[Zone],
         limits: CopperLimits,

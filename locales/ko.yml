@@ -283,6 +283,7 @@ render.viewport.pending: "기판 형상 데이터가 준비되었습니다. GPU 
 import.cancel: "가져오기 취소"
 render.prepare.invalid: "객체 %{object}의 렌더링 형상을 준비할 수 없습니다."
 render.prepare.allocation: "렌더링 데이터를 준비할 메모리가 부족합니다. 다른 기판을 닫고 다시 시도하세요."
+render.prepare.memory_pressure: "시스템 메모리가 부족한 상태입니다. 렌더링 데이터에 %{actual} B가 필요하지만 %{available} B만 확보할 수 있습니다. 다른 애플리케이션이나 기판을 닫고 다시 시도하세요."
 render.trace.scope: "배선, 기판 외곽선, 동박, 패드와 드릴을 표시합니다. 백드릴 오버레이와 텍스트는 아직 표시되지 않습니다."
 render.trace.upload: "기판 형상 업로드 중: %{completed} / %{total} 바이트"
 app.startup.invalid_option: "알 수 없거나 중복된 시작 옵션: %{option}."

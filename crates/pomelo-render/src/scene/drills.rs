@@ -15,6 +15,37 @@ pub struct PreparedDrills {
     pub geometry: PreparedPads,
 }
 impl PreparedDrills {
+    /// Estimated reservation for [`Self::build`].
+    pub fn estimate_build_bytes(pins: &[Pin], vias: &[Via]) -> usize {
+        let count = pins
+            .len()
+            .saturating_add(vias.len())
+            .saturating_add(vias.iter().filter(|via| via.backdrill.is_some()).count());
+        let scope_layers = vias.iter().fold(0usize, |count, via| {
+            count
+                .saturating_add(via.pads.len())
+                .saturating_add(via.pads.iter().filter(|pad| pad.backdrill).count())
+        });
+        let custom_count = pins
+            .iter()
+            .filter(|p| p.drill_shape.custom.is_some())
+            .count()
+            .saturating_add(
+                vias.iter()
+                    .filter(|p| p.drill_shape.custom.is_some())
+                    .count(),
+            );
+        (count - custom_count)
+            .saturating_mul(std::mem::size_of::<PadInstance>())
+            .saturating_add(custom_count.saturating_mul(std::mem::size_of::<CustomPadInstance>()))
+            .saturating_add(std::mem::size_of::<PadBatch>())
+            .saturating_add(scope_layers.saturating_mul(std::mem::size_of::<LayerId>()))
+            .saturating_add(
+                vias.len()
+                    .saturating_mul(2 * std::mem::size_of::<Vec<LayerId>>()),
+            )
+    }
+
     pub fn build(
         pins: &[Pin],
         vias: &[Via],

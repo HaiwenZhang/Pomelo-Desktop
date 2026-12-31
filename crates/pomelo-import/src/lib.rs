@@ -439,14 +439,10 @@ impl TextEncoding {
 
 use std::sync::OnceLock;
 
-/// Cached total physical RAM reported by the OS (0 if unavailable).
+/// Cached effective physical/container RAM reported by the OS (`0` if unavailable).
 pub(crate) fn system_memory_bytes() -> u64 {
     static TOTAL_RAM: OnceLock<u64> = OnceLock::new();
-    *TOTAL_RAM.get_or_init(|| {
-        let mut system = sysinfo::System::new();
-        system.refresh_memory();
-        system.total_memory()
-    })
+    *TOTAL_RAM.get_or_init(|| pomelo_core::memory::sample_system_memory(0).effective_total)
 }
 
 /// Scale a conservative byte budget with physical RAM, clamped between `[min_bytes, max_bytes]`.

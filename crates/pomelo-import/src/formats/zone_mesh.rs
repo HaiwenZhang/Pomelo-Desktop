@@ -98,19 +98,11 @@ pub(crate) fn placeholder(mesh: &PendingCopperMesh) -> Result<CopperMesh, MeshEr
     Ok(result)
 }
 fn physical_allowance() -> usize {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory();
-    let total = system.total_memory();
-    if total == 0 {
+    let snap = pomelo_core::memory::sample_system_memory(0);
+    if snap.effective_total == 0 {
         return 512 * 1024 * 1024;
     }
-    #[cfg(target_os = "macos")]
-    let available = system
-        .available_memory()
-        .max(total.saturating_sub(system.used_memory()));
-    #[cfg(not(target_os = "macos"))]
-    let available = system.available_memory();
-    usize::try_from((available / 4).min(total / 8)).unwrap_or(usize::MAX)
+    usize::try_from((snap.cache_headroom / 4).min(snap.effective_total / 8)).unwrap_or(usize::MAX)
 }
 fn count(
     cpu: usize,

@@ -427,6 +427,7 @@ message_keys! {
     GpuProbeUsage => "render.probe.usage" [],
     RenderPrepareInvalid => "render.prepare.invalid" ["object"],
     RenderPrepareAllocation => "render.prepare.allocation" [],
+    RenderMemoryPressure => "render.prepare.memory_pressure" ["actual", "available"],
     TraceViewportScope => "render.trace.scope" [],
     TraceUpload => "render.trace.upload" ["completed", "total"],
     GpuFailed => "render.failed" [],

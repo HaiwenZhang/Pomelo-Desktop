@@ -72,6 +72,10 @@ pub enum PrepareError {
     Cancelled,
     #[error("RENDER_PREPARE_LIMIT actual={actual} limit={limit}")]
     Limit { actual: usize, limit: usize },
+    /// The system reported too little reclaimable memory to grant the request;
+    /// distinct from [`Self::Limit`], which means the board exceeded a healthy budget.
+    #[error("RENDER_PREPARE_MEMORY_PRESSURE actual={actual} available={available}")]
+    MemoryPressure { actual: usize, available: usize },
     #[error("RENDER_PREPARE_COUNT_LIMIT actual={actual} limit={limit}")]
     CountLimit { actual: usize, limit: usize },
     #[error("RENDER_PREPARE_INVALID object={0:?}")]
@@ -100,6 +104,17 @@ impl PrepareError {
                     .message
                     .arg("actual", *actual)
                     .arg("limit", *limit);
+                diagnostic
+            }
+            Self::MemoryPressure { actual, available } => {
+                let mut diagnostic = Diagnostic::error(
+                    "RENDER_PREPARE_MEMORY_PRESSURE",
+                    MessageKey::RenderMemoryPressure,
+                );
+                diagnostic.message = diagnostic
+                    .message
+                    .arg("actual", *actual)
+                    .arg("available", *available);
                 diagnostic
             }
             Self::Invalid(id) => {
@@ -134,6 +149,56 @@ impl PreparedTracks {
                     .capacity()
                     .saturating_mul(size_of::<TraceBatch>()),
             )
+    }
+
+    /// Estimated reservation before building trace and outline segments.
+    pub fn estimate_segments_bytes(segment_count: usize, layer_count: usize) -> usize {
+        segment_count
+            .saturating_mul(size_of::<TraceInstance>())
+            .saturating_add(
+                layer_count
+                    .max(1)
+                    .saturating_mul(2 * size_of::<TraceBatch>()),
+            )
+    }
+
+    /// Estimated peak reservation (instances + temporary owner/order buffers) for drawings.
+    pub fn estimate_drawings_bytes(drawings: &[pomelo_core::model::BoardDrawing]) -> usize {
+        let count = drawings
+            .iter()
+            .fold(0usize, |acc, d| acc.saturating_add(d.segments.len()));
+        count.saturating_mul(
+            size_of::<TraceInstance>() + size_of::<ObjectId>() + size_of::<(u32, u32)>(),
+        )
+    }
+
+    /// Estimated peak reservation for zone boundary strokes.
+    pub fn estimate_zone_outlines_bytes(zones: &[pomelo_core::model::Zone]) -> usize {
+        let count = zones.iter().fold(0usize, |count, zone| {
+            count.saturating_add(if zone.paths.is_empty() {
+                zone.mesh.vertices.len()
+            } else {
+                zone.paths.iter().map(Vec::len).sum()
+            })
+        });
+        count
+            .saturating_mul(size_of::<TraceInstance>())
+            .saturating_add(zones.len().saturating_mul(size_of::<ObjectId>()))
+    }
+
+    /// Estimated reservation for component placement outlines.
+    pub fn estimate_placements_bytes(scene: &pomelo_core::model::BoardScene) -> usize {
+        let mut count = 0usize;
+        for component in &scene.components {
+            if let Some(body) = &component.body {
+                for region in &body.regions {
+                    for path in &region.paths {
+                        count = count.saturating_add(path.len());
+                    }
+                }
+            }
+        }
+        count.saturating_mul(size_of::<TraceInstance>())
     }
     /// Exact zone boundaries, including holes, retain their owning zone identity.
     /// Compact polygon rings are used only when no analytic paths are retained.

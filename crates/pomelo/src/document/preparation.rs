@@ -179,181 +179,212 @@ pub(crate) fn prepare_document(input: DocumentPreparation) -> Result<PreparedDoc
         })
     };
 
-    let parallel_ready = std::thread::available_parallelism().map_or(1, usize::from) >= 2;
-    let total_avail = preparation_memory.refresh_available();
-    let parallel_result = if parallel_ready && total_avail >= 64 * 1024 * 1024 {
-        let lane_cap = total_avail / 3;
-        let scene = &board.scene;
-        let cancel = &cancellation;
+    let snapshot = preparation_memory.refresh_system();
+    let picking_budget = if snapshot.constrained_by_pressure {
+        snapshot.budget_ceiling.max(64 * 1024 * 1024)
+    } else {
+        (snapshot.budget_ceiling / 2).max(512 * 1024 * 1024)
+    };
+    let scene = &board.scene;
+    let cancel = &cancellation;
+
+    let build_tracks_lane = |budget: MemoryBudget| -> Result<_, LoadError> {
+        let mem = crate::services::preparation_memory::PreparationMemory::new(budget);
+        let tracks_est = PreparedTracks::estimate_segments_bytes(
+            scene.segments.len().saturating_add(scene.outline.len()),
+            scene.layers.len(),
+        );
+        let tracks = mem.prepare_stage(
+            tracks_est,
+            |_, bytes| {
+                PreparedTracks::build_with_outline(
+                    &scene.segments,
+                    &scene.outline,
+                    TraceLimits {
+                        max_instances: u32::MAX as usize,
+                        max_bytes: bytes,
+                    },
+                    cancel,
+                )
+            },
+            PreparedTracks::allocation_bytes,
+        )?;
+        let drawings = mem.prepare_stage(
+            PreparedTracks::estimate_drawings_bytes(&scene.drawings),
+            |_, bytes| {
+                PreparedTracks::build_drawings(
+                    &scene.drawings,
+                    TraceLimits {
+                        max_instances: u32::MAX as usize,
+                        max_bytes: bytes,
+                    },
+                    cancel,
+                )
+            },
+            PreparedTracks::allocation_bytes,
+        )?;
+        let zone_outlines = mem.prepare_stage(
+            PreparedTracks::estimate_zone_outlines_bytes(&scene.zones),
+            |_, bytes| {
+                PreparedTracks::build_zone_outlines(
+                    &scene.zones,
+                    TraceLimits {
+                        max_instances: u32::MAX as usize,
+                        max_bytes: bytes,
+                    },
+                    cancel,
+                )
+            },
+            PreparedTracks::allocation_bytes,
+        )?;
+        Ok((tracks, drawings, zone_outlines))
+    };
+
+    let build_copper_lane = |budget: MemoryBudget| -> Result<_, LoadError> {
+        let mem = crate::services::preparation_memory::PreparationMemory::new(budget);
+        let copper = mem.prepare_stage(
+            PreparedCopper::estimate_scene_bytes(scene),
+            |_, bytes| {
+                PreparedCopper::build_scene(
+                    std::sync::Arc::clone(scene),
+                    CopperLimits {
+                        max_vertices: u32::MAX as usize,
+                        max_indices: u32::MAX as usize,
+                        max_zones: u32::MAX as usize,
+                        max_bytes: bytes,
+                    },
+                    cancel,
+                )
+            },
+            PreparedCopper::allocation_bytes,
+        )?;
+        let placement_outlines = mem.prepare_stage(
+            PreparedTracks::estimate_placements_bytes(scene),
+            |_, bytes| {
+                PreparedTracks::build_placements(
+                    scene,
+                    TraceLimits {
+                        max_instances: u32::MAX as usize,
+                        max_bytes: bytes,
+                    },
+                    cancel,
+                )
+            },
+            PreparedTracks::allocation_bytes,
+        )?;
+        let placements = mem.prepare_stage(
+            0,
+            |reservation, bytes| {
+                pomelo_render::scene::placement::prepare_reserved(
+                    scene,
+                    reservation,
+                    CopperLimits {
+                        max_bytes: bytes,
+                        ..Default::default()
+                    },
+                    cancel,
+                )
+            },
+            PreparedCopper::allocation_bytes,
+        )?;
+        Ok((copper, placement_outlines, placements))
+    };
+
+    let build_pads_lane = |budget: MemoryBudget| -> Result<_, LoadError> {
+        let mem = crate::services::preparation_memory::PreparationMemory::new(budget);
+        let mut pads = mem.prepare_stage(
+            pomelo_render::pads::PreparedPads::estimate_build_bytes(&scene.pins, &scene.vias),
+            |_, bytes| {
+                pomelo_render::pads::PreparedPads::build(
+                    &scene.pins,
+                    &scene.vias,
+                    pomelo_render::pads::PadLimits {
+                        max_pads: u32::MAX as usize,
+                        max_bytes: bytes,
+                    },
+                    cancel,
+                )
+            },
+            pomelo_render::pads::PreparedPads::allocation_bytes,
+        )?;
+        pads.custom_mesh = Some(std::sync::Arc::new(mem.prepare_stage(
+            pads.estimate_custom_mesh_bytes(),
+            |_, bytes| {
+                pads.build_custom_meshes(
+                    CopperLimits {
+                        max_vertices: u32::MAX as usize,
+                        max_indices: u32::MAX as usize,
+                        max_zones: u32::MAX as usize,
+                        max_bytes: bytes,
+                    },
+                    &pomelo_core::copper::MeshLimits::default(),
+                    cancel,
+                )
+            },
+            PreparedCopper::allocation_bytes,
+        )?));
+        let drills = mem.prepare_stage(
+            pomelo_render::drills::PreparedDrills::estimate_build_bytes(&scene.pins, &scene.vias),
+            |_, bytes| {
+                pomelo_render::drills::PreparedDrills::build(
+                    &scene.pins,
+                    &scene.vias,
+                    pomelo_render::pads::PadLimits {
+                        max_pads: u32::MAX as usize,
+                        max_bytes: bytes,
+                    },
+                    cancel,
+                )
+            },
+            |drills| drills.geometry.allocation_bytes(),
+        )?;
+        Ok((pads, drills))
+    };
+
+    let build_indexes_lane = || -> Result<_, LoadError> {
+        let search = pomelo_core::search::SearchIndex::build(scene, cancel)
+            .map_err(LoadError::Search)?
+            .ok_or(pomelo_render::tracks::PrepareError::Cancelled)?
+            .with_locale(search_locale)
+            .map_err(LoadError::Search)?;
+        let picking = pomelo_core::picking_index::BoardPickingIndex::build_with_budget(
+            std::sync::Arc::clone(scene),
+            pomelo_render::tracks::TraceLimits::default().max_instances,
+            picking_budget,
+            cancel,
+        )
+        .map_err(LoadError::Picking)?;
+        Ok((search, picking))
+    };
+
+    // Run all lanes concurrently against the shared pool unless on a single core or under
+    // Critical OS memory distress (where serial execution avoids overlapping scratch allocations).
+    let run_parallel = std::thread::available_parallelism().map_or(1, usize::from) >= 2
+        && snapshot.pressure != pomelo_core::memory::MemoryPressure::Critical;
+
+    let (
+        (tracks, drawings, zone_outlines),
+        (copper, placement_outlines, placements),
+        (pads, drills),
+        PreparedTextBundle {
+            source_strokes,
+            label_index,
+            texts,
+            prepared_text_ids,
+            mut text_diagnostics,
+        },
+        (search, base_picking),
+    ) = if run_parallel {
         let font_cfg = source_font.clone();
         std::thread::scope(|scope| {
             let b1 = preparation_budget.clone();
-            let lane_tracks = scope.spawn(move || -> Result<_, LoadError> {
-                let mut mem = crate::services::preparation_memory::PreparationMemory::new(b1);
-                let tracks = mem.prepare_bounded(
-                    lane_cap,
-                    |bytes| {
-                        PreparedTracks::build_with_outline(
-                            &scene.segments,
-                            &scene.outline,
-                            TraceLimits {
-                                max_instances: u32::MAX as usize,
-                                max_bytes: bytes,
-                            },
-                            cancel,
-                        )
-                    },
-                    PreparedTracks::allocation_bytes,
-                )?;
-                let drawings = mem.prepare_bounded(
-                    lane_cap,
-                    |bytes| {
-                        PreparedTracks::build_drawings(
-                            &scene.drawings,
-                            TraceLimits {
-                                max_instances: u32::MAX as usize,
-                                max_bytes: bytes,
-                            },
-                            cancel,
-                        )
-                    },
-                    PreparedTracks::allocation_bytes,
-                )?;
-                let zone_outlines = mem.prepare_bounded(
-                    lane_cap,
-                    |bytes| {
-                        PreparedTracks::build_zone_outlines(
-                            &scene.zones,
-                            TraceLimits {
-                                max_instances: u32::MAX as usize,
-                                max_bytes: bytes,
-                            },
-                            cancel,
-                        )
-                    },
-                    PreparedTracks::allocation_bytes,
-                )?;
-                Ok((tracks, drawings, zone_outlines))
-            });
-
+            let lane_tracks = scope.spawn(move || build_tracks_lane(b1));
             let b2 = preparation_budget.clone();
-            let lane_copper = scope.spawn(move || -> Result<_, LoadError> {
-                let mut mem = crate::services::preparation_memory::PreparationMemory::new(b2);
-                let copper = mem.prepare_bounded(
-                    lane_cap,
-                    |bytes| {
-                        PreparedCopper::build_scene(
-                            std::sync::Arc::clone(scene),
-                            CopperLimits {
-                                max_vertices: u32::MAX as usize,
-                                max_indices: u32::MAX as usize,
-                                max_zones: u32::MAX as usize,
-                                max_bytes: bytes,
-                            },
-                            cancel,
-                        )
-                    },
-                    PreparedCopper::allocation_bytes,
-                )?;
-                let placement_outlines = mem.prepare_bounded(
-                    lane_cap,
-                    |bytes| {
-                        PreparedTracks::build_placements(
-                            scene,
-                            TraceLimits {
-                                max_instances: u32::MAX as usize,
-                                max_bytes: bytes,
-                            },
-                            cancel,
-                        )
-                    },
-                    PreparedTracks::allocation_bytes,
-                )?;
-                let placements = mem.prepare_bounded(
-                    lane_cap,
-                    |bytes| {
-                        pomelo_render::scene::placement::prepare(
-                            scene,
-                            CopperLimits {
-                                max_bytes: bytes,
-                                ..Default::default()
-                            },
-                            cancel,
-                        )
-                    },
-                    PreparedCopper::allocation_bytes,
-                )?;
-                Ok((copper, placement_outlines, placements))
-            });
-
+            let lane_copper = scope.spawn(move || build_copper_lane(b2));
             let b3 = preparation_budget.clone();
-            let lane_pads = scope.spawn(move || -> Result<_, LoadError> {
-                let mut mem = crate::services::preparation_memory::PreparationMemory::new(b3);
-                let mut pads = mem.prepare_bounded(
-                    lane_cap,
-                    |bytes| {
-                        pomelo_render::pads::PreparedPads::build(
-                            &scene.pins,
-                            &scene.vias,
-                            pomelo_render::pads::PadLimits {
-                                max_pads: u32::MAX as usize,
-                                max_bytes: bytes,
-                            },
-                            cancel,
-                        )
-                    },
-                    pomelo_render::pads::PreparedPads::allocation_bytes,
-                )?;
-                pads.custom_mesh = Some(std::sync::Arc::new(mem.prepare_bounded(
-                    lane_cap,
-                    |bytes| {
-                        pads.build_custom_meshes(
-                            CopperLimits {
-                                max_vertices: u32::MAX as usize,
-                                max_indices: u32::MAX as usize,
-                                max_zones: u32::MAX as usize,
-                                max_bytes: bytes,
-                            },
-                            &pomelo_core::copper::MeshLimits::default(),
-                            cancel,
-                        )
-                    },
-                    PreparedCopper::allocation_bytes,
-                )?));
-                let drills = mem.prepare_bounded(
-                    lane_cap,
-                    |bytes| {
-                        pomelo_render::drills::PreparedDrills::build(
-                            &scene.pins,
-                            &scene.vias,
-                            pomelo_render::pads::PadLimits {
-                                max_pads: u32::MAX as usize,
-                                max_bytes: bytes,
-                            },
-                            cancel,
-                        )
-                    },
-                    |drills| drills.geometry.allocation_bytes(),
-                )?;
-                Ok((pads, drills))
-            });
-
+            let lane_pads = scope.spawn(move || build_pads_lane(b3));
             let lane_texts = scope.spawn(move || prepare_texts(scene, font_cfg, cancel));
-
-            let lane_indexes = scope.spawn(move || -> Result<_, LoadError> {
-                let search = pomelo_core::search::SearchIndex::build(scene, cancel)
-                    .map_err(LoadError::Search)?
-                    .ok_or(pomelo_render::tracks::PrepareError::Cancelled)?
-                    .with_locale(search_locale)
-                    .map_err(LoadError::Search)?;
-                let picking = pomelo_core::picking_index::BoardPickingIndex::build(
-                    std::sync::Arc::clone(scene),
-                    pomelo_render::tracks::TraceLimits::default().max_instances,
-                    cancel,
-                )
-                .map_err(LoadError::Picking)?;
-                Ok((search, picking))
-            });
+            let lane_indexes = scope.spawn(build_indexes_lane);
 
             let r1 = lane_tracks
                 .join()
@@ -371,173 +402,18 @@ pub(crate) fn prepare_document(input: DocumentPreparation) -> Result<PreparedDoc
                 .join()
                 .map_err(|_| LoadError::Prepare(pomelo_render::tracks::PrepareError::Allocation))?;
             Ok::<_, LoadError>((r1?, r2?, r3?, r4?, r5?))
-        })
+        })?
     } else {
-        Err(LoadError::Prepare(
-            pomelo_render::tracks::PrepareError::Limit {
-                actual: 0,
-                limit: 0,
-            },
-        ))
-    };
-
-    let (
-        (tracks, drawings, zone_outlines),
-        (copper, placement_outlines, placements),
-        (pads, drills),
-        PreparedTextBundle {
-            source_strokes,
-            label_index,
-            texts,
-            prepared_text_ids,
-            mut text_diagnostics,
-        },
-        (search, base_picking),
-    ) = match parallel_result {
-        Ok(tuple) => tuple,
-        Err(LoadError::Prepare(pomelo_render::tracks::PrepareError::Limit { .. })) => {
-            // Fall back to full-allowance serial preparation if a skewed stage outgrew its share.
-            let tracks = preparation_memory.prepare(
-                |bytes| {
-                    PreparedTracks::build_with_outline(
-                        &board.scene.segments,
-                        &board.scene.outline,
-                        TraceLimits {
-                            max_instances: u32::MAX as usize,
-                            max_bytes: bytes,
-                        },
-                        &cancellation,
-                    )
-                },
-                PreparedTracks::allocation_bytes,
-            )?;
-            let drawings = preparation_memory.prepare(
-                |bytes| {
-                    PreparedTracks::build_drawings(
-                        &board.scene.drawings,
-                        TraceLimits {
-                            max_instances: u32::MAX as usize,
-                            max_bytes: bytes,
-                        },
-                        &cancellation,
-                    )
-                },
-                PreparedTracks::allocation_bytes,
-            )?;
-            let zone_outlines = preparation_memory.prepare(
-                |bytes| {
-                    PreparedTracks::build_zone_outlines(
-                        &board.scene.zones,
-                        TraceLimits {
-                            max_instances: u32::MAX as usize,
-                            max_bytes: bytes,
-                        },
-                        &cancellation,
-                    )
-                },
-                PreparedTracks::allocation_bytes,
-            )?;
-            begin_stage(ImportStage::PreparingTexts)?;
-            let text_bundle = prepare_texts(&board.scene, source_font, &cancellation)?;
-            begin_stage(ImportStage::PreparingCopper)?;
-            let copper = preparation_memory.prepare(
-                |bytes| {
-                    PreparedCopper::build_scene(
-                        std::sync::Arc::clone(&board.scene),
-                        CopperLimits {
-                            max_vertices: u32::MAX as usize,
-                            max_indices: u32::MAX as usize,
-                            max_zones: u32::MAX as usize,
-                            max_bytes: bytes,
-                        },
-                        &cancellation,
-                    )
-                },
-                PreparedCopper::allocation_bytes,
-            )?;
-            begin_stage(ImportStage::PreparingPads)?;
-            let placement_outlines = preparation_memory.prepare_tracks(|limits| {
-                PreparedTracks::build_placements(&board.scene, limits, &cancellation)
-            })?;
-            let placements = preparation_memory.prepare(
-                |bytes| {
-                    pomelo_render::scene::placement::prepare(
-                        &board.scene,
-                        CopperLimits {
-                            max_bytes: bytes,
-                            ..Default::default()
-                        },
-                        &cancellation,
-                    )
-                },
-                PreparedCopper::allocation_bytes,
-            )?;
-            let mut pads = preparation_memory.prepare(
-                |bytes| {
-                    pomelo_render::pads::PreparedPads::build(
-                        &board.scene.pins,
-                        &board.scene.vias,
-                        pomelo_render::pads::PadLimits {
-                            max_pads: u32::MAX as usize,
-                            max_bytes: bytes,
-                        },
-                        &cancellation,
-                    )
-                },
-                pomelo_render::pads::PreparedPads::allocation_bytes,
-            )?;
-            pads.custom_mesh = Some(std::sync::Arc::new(preparation_memory.prepare(
-                |bytes| {
-                    pads.build_custom_meshes(
-                        CopperLimits {
-                            max_vertices: u32::MAX as usize,
-                            max_indices: u32::MAX as usize,
-                            max_zones: u32::MAX as usize,
-                            max_bytes: bytes,
-                        },
-                        &pomelo_core::copper::MeshLimits::default(),
-                        &cancellation,
-                    )
-                },
-                PreparedCopper::allocation_bytes,
-            )?));
-            begin_stage(ImportStage::PreparingDrills)?;
-            let drills = preparation_memory.prepare(
-                |bytes| {
-                    pomelo_render::drills::PreparedDrills::build(
-                        &board.scene.pins,
-                        &board.scene.vias,
-                        pomelo_render::pads::PadLimits {
-                            max_pads: u32::MAX as usize,
-                            max_bytes: bytes,
-                        },
-                        &cancellation,
-                    )
-                },
-                |drills| drills.geometry.allocation_bytes(),
-            )?;
-            begin_stage(ImportStage::BuildingSearch)?;
-            let search = pomelo_core::search::SearchIndex::build(&board.scene, &cancellation)
-                .map_err(LoadError::Search)?
-                .ok_or(pomelo_render::tracks::PrepareError::Cancelled)?
-                .with_locale(search_locale)
-                .map_err(LoadError::Search)?;
-            begin_stage(ImportStage::BuildingPicking)?;
-            let base_picking = pomelo_core::picking_index::BoardPickingIndex::build(
-                board.scene.clone(),
-                pomelo_render::tracks::TraceLimits::default().max_instances,
-                &cancellation,
-            )
-            .map_err(LoadError::Picking)?;
-            (
-                (tracks, drawings, zone_outlines),
-                (copper, placement_outlines, placements),
-                (pads, drills),
-                text_bundle,
-                (search, base_picking),
-            )
-        }
-        Err(other) => return Err(other),
+        let r1 = build_tracks_lane(preparation_budget.clone())?;
+        begin_stage(ImportStage::PreparingTexts)?;
+        let r4 = prepare_texts(scene, source_font, cancel)?;
+        begin_stage(ImportStage::PreparingCopper)?;
+        let r2 = build_copper_lane(preparation_budget.clone())?;
+        begin_stage(ImportStage::PreparingPads)?;
+        let r3 = build_pads_lane(preparation_budget.clone())?;
+        begin_stage(ImportStage::BuildingSearch)?;
+        let r5 = build_indexes_lane()?;
+        (r1, r2, r3, r4, r5)
     };
     begin_stage(ImportStage::BuildingPicking)?;
     let mut pick_quads = Vec::new();

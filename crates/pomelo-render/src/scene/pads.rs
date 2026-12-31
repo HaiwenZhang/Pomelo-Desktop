@@ -244,6 +244,57 @@ impl PreparedPads {
         Ok(prepared)
     }
 
+    /// Estimated peak reservation for [`Self::build_custom_meshes`].
+    pub fn estimate_custom_mesh_bytes(&self) -> usize {
+        let (mut points, mut indices, mut ring_count) = (0usize, 0usize, 0usize);
+        for source in &self.custom {
+            if let Some(geometry) = &source.pad.custom {
+                for ring in &geometry.contours {
+                    ring_count = ring_count.saturating_add(1);
+                    points = points.saturating_add(ring.len());
+                    indices =
+                        indices.saturating_add(ring.len().saturating_sub(2).saturating_mul(3));
+                }
+            }
+        }
+        points
+            .saturating_mul(64)
+            .saturating_add(indices.saturating_mul(8))
+            .saturating_add(ring_count.saturating_mul(128))
+            .saturating_add(self.custom.len().saturating_mul(1024))
+    }
+
+    /// Estimated reservation for [`Self::build`] across analytic and custom pad placements.
+    pub fn estimate_build_bytes(pins: &[Pin], vias: &[Via]) -> usize {
+        let mut analytic_count = 0usize;
+        let mut custom_count = 0usize;
+        let mut outline_edges = 0usize;
+        for pad in pins.iter().flat_map(|pin| &pin.pads).chain(
+            vias.iter()
+                .flat_map(|via| via.pads.iter().filter(|pad| !pad.backdrill)),
+        ) {
+            if let Some(custom) = &pad.custom {
+                custom_count = custom_count.saturating_add(1);
+                outline_edges = outline_edges.saturating_add(
+                    custom
+                        .paths
+                        .iter()
+                        .map(Vec::len)
+                        .sum::<usize>()
+                        .max(custom.contours.iter().map(Vec::len).sum()),
+                );
+            } else {
+                analytic_count = analytic_count.saturating_add(1);
+            }
+        }
+        analytic_count
+            .saturating_mul(std::mem::size_of::<PadInstance>())
+            .saturating_add(custom_count.saturating_mul(std::mem::size_of::<CustomPadInstance>()))
+            .saturating_add(
+                outline_edges.saturating_mul(std::mem::size_of::<crate::tracks::TraceInstance>()),
+            )
+    }
+
     pub fn build(
         pins: &[Pin],
         vias: &[Via],

@@ -1,4 +1,11 @@
-//! Shared byte reservations for simultaneously resident and temporary buffers.
+//! Shared byte reservations and cross-platform memory telemetry.
+mod probe;
+mod telemetry;
+
+pub use telemetry::{
+    MemoryPressure, SystemMemorySampler, SystemMemorySnapshot, sample_system_memory,
+};
+
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug)]
@@ -6,6 +13,8 @@ struct State {
     used: usize,
     limit: usize,
     peak: usize,
+    pressure: MemoryPressure,
+    constrained_by_pressure: bool,
 }
 
 /// Clones share one ceiling; a reservation returns its bytes when dropped.
@@ -31,6 +40,8 @@ impl MemoryBudget {
             used: 0,
             limit,
             peak: 0,
+            pressure: MemoryPressure::Normal,
+            constrained_by_pressure: false,
         })))
     }
     fn state(&self) -> MutexGuard<'_, State> {
@@ -55,6 +66,26 @@ impl MemoryBudget {
     /// A lower ceiling leaves live reservations valid but blocks additional growth.
     pub fn set_limit(&self, limit: usize) {
         self.state().limit = limit;
+    }
+
+    /// Atomically update the shared ceiling and OS pressure state across all worker clones.
+    pub fn apply_snapshot(&self, snapshot: SystemMemorySnapshot) {
+        let mut state = self.state();
+        state.limit = snapshot.budget_ceiling;
+        state.pressure = snapshot.pressure;
+        state.constrained_by_pressure = snapshot.constrained_by_pressure;
+    }
+
+    pub fn pressure(&self) -> MemoryPressure {
+        self.state().pressure
+    }
+
+    pub fn constrained_by_pressure(&self) -> bool {
+        self.state().constrained_by_pressure
+    }
+
+    pub fn set_constrained_by_pressure(&self, constrained: bool) {
+        self.state().constrained_by_pressure = constrained;
     }
 
     pub fn reserve(&self, bytes: usize) -> Result<MemoryReservation, MemoryLimit> {
@@ -86,8 +117,24 @@ impl MemoryBudget {
 }
 
 impl MemoryReservation {
+    /// Start an empty reservation tied to `budget` for incremental growth across stages.
+    pub fn empty(budget: &MemoryBudget) -> Self {
+        Self {
+            budget: budget.clone(),
+            bytes: 0,
+        }
+    }
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+    /// Atomically acquire `delta` additional bytes before allocating a new buffer chunk.
+    /// On failure, the existing reservation and shared budget remain unchanged.
+    pub fn grow(&mut self, delta: usize) -> Result<(), MemoryLimit> {
+        let target = self.bytes.checked_add(delta).ok_or_else(|| MemoryLimit {
+            actual: usize::MAX,
+            limit: self.budget.limit(),
+        })?;
+        self.resize(target)
     }
     /// Grow before allocation and shrink after old buffers have been released.
     /// Failed growth leaves the original reservation unchanged.

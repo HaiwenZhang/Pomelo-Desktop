@@ -69,6 +69,39 @@ fn required<'a>(fields: &'a HashMap<String, String>, key: &str) -> Result<&'a st
 fn copper(kind: &str) -> bool {
     matches!(kind, "SIGNAL" | "POWER_GROUND" | "MIXED")
 }
+/// Matrix position of a layer relative to the copper stack: copper layer `k` is at `2k + 1`;
+/// a non-copper layer above copper layer `k` (and below `k - 1`) is at `2k`.
+fn stack_rank(copper_before: usize, is_copper: bool) -> usize {
+    2 * copper_before + usize::from(is_copper)
+}
+/// Resolve a drill span to copper layers. Some exporters (e.g. Zuken CR-8000) anchor
+/// through-hole spans on the outer silkscreen/mask layers rather than the outer copper, so
+/// non-copper endpoints are clamped to the nearest copper layer inside the span.
+fn drill_span(
+    ranks: &HashMap<String, usize>,
+    copper_count: usize,
+    start: &str,
+    end: &str,
+) -> Result<(LayerId, LayerId), ImportError> {
+    let start = *ranks
+        .get(start)
+        .ok_or_else(|| error("Missing drill start layer"))?;
+    let end = *ranks
+        .get(end)
+        .ok_or_else(|| error("Missing drill end layer"))?;
+    let (lo, hi) = (start.min(end), start.max(end));
+    let first = lo / 2;
+    let last = hi.checked_sub(1).map(|h| h / 2);
+    let Some(last) = last.filter(|&last| first <= last && last < copper_count) else {
+        return Err(error("Drill span covers no copper layer"));
+    };
+    let (first, last) = (LayerId(first as u32), LayerId(last as u32));
+    Ok(if start <= end {
+        (first, last)
+    } else {
+        (last, first)
+    })
+}
 struct SourceLayer {
     name: String,
     kind: String,
@@ -451,12 +484,16 @@ pub(super) fn read(bytes: &[u8], context: &ImportContext<'_>) -> Result<ParsedBo
     let mut layers = Vec::new();
     let mut seen = HashSet::new();
     let mut copper_ids = HashMap::new();
+    let mut layer_ranks = HashMap::new();
     for row in rows {
         let source_name = required(&row, "NAME")?;
         let name = source_name.to_ascii_lowercase();
         let kind = required(&row, "TYPE")?.to_owned();
         if !seen.insert(name.clone()) || row.get("POLARITY").is_some_and(|p| p != "POSITIVE") {
             return Err(error("Duplicate layer/negative layer polarity"));
+        }
+        if row.get("CONTEXT").is_none_or(|c| c == "BOARD") {
+            layer_ranks.insert(name.clone(), stack_rank(copper_ids.len(), copper(&kind)));
         }
         let display = if copper(&kind) {
             let id = LayerId(output.scene.layers.len() as u32);
@@ -647,12 +684,8 @@ pub(super) fn read(bytes: &[u8], context: &ImportContext<'_>) -> Result<ParsedBo
                             context,
                         )?;
                         if subnet.is_some_and(|s| connections.subnets[s].kind == "VIA") {
-                            owners[i].start = *copper_ids
-                                .get(&l.start)
-                                .ok_or_else(|| error("Missing drill start layer"))?;
-                            owners[i].end = *copper_ids
-                                .get(&l.end)
-                                .ok_or_else(|| error("Missing drill end layer"))?;
+                            (owners[i].start, owners[i].end) =
+                                drill_span(&layer_ranks, copper_ids.len(), &l.start, &l.end)?;
                         }
                     } else if copper(&l.kind) {
                         let i = owner(
@@ -845,4 +878,68 @@ pub(super) fn read(bytes: &[u8], context: &ImportContext<'_>) -> Result<ParsedBo
         output.diagnostics.push(format!("ODB++ {} opaque description properties omitted; geometry/references decoded independently",archive.opaque));
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod drill_span_tests {
+    use super::*;
+
+    /// SYMBOL-A, WIR1, WIR2, WIR3, SYMBOL-B (Zuken-style outer anchors).
+    fn ranks() -> HashMap<String, usize> {
+        let mut copper_before = 0;
+        let mut ranks = HashMap::new();
+        for (name, is_copper) in [
+            ("symbol-a", false),
+            ("resist-a", false),
+            ("wir1", true),
+            ("dielectric_1_2", false),
+            ("wir2", true),
+            ("wir3", true),
+            ("resist-b", false),
+            ("symbol-b", false),
+        ] {
+            ranks.insert(name.to_owned(), stack_rank(copper_before, is_copper));
+            copper_before += usize::from(is_copper);
+        }
+        ranks
+    }
+
+    #[test]
+    fn copper_endpoints_are_used_directly() {
+        let ranks = ranks();
+        assert_eq!(
+            drill_span(&ranks, 3, "wir1", "wir2").unwrap(),
+            (LayerId(0), LayerId(1))
+        );
+        assert_eq!(
+            drill_span(&ranks, 3, "wir3", "wir2").unwrap(),
+            (LayerId(2), LayerId(1))
+        );
+    }
+
+    #[test]
+    fn non_copper_endpoints_clamp_to_nearest_copper_inside_the_span() {
+        let ranks = ranks();
+        assert_eq!(
+            drill_span(&ranks, 3, "symbol-a", "wir2").unwrap(),
+            (LayerId(0), LayerId(1))
+        );
+        assert_eq!(
+            drill_span(&ranks, 3, "symbol-a", "symbol-b").unwrap(),
+            (LayerId(0), LayerId(2))
+        );
+        assert_eq!(
+            drill_span(&ranks, 3, "symbol-b", "resist-a").unwrap(),
+            (LayerId(2), LayerId(0))
+        );
+    }
+
+    #[test]
+    fn spans_without_copper_or_unknown_layers_are_rejected() {
+        let ranks = ranks();
+        assert!(drill_span(&ranks, 3, "symbol-a", "resist-a").is_err());
+        assert!(drill_span(&ranks, 3, "resist-b", "symbol-b").is_err());
+        assert!(drill_span(&ranks, 3, "missing", "wir2").is_err());
+        assert!(drill_span(&ranks, 3, "wir1", "missing").is_err());
+    }
 }
