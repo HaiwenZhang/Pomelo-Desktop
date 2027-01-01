@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -19,6 +19,7 @@ use std::{
 pub struct CopperTelemetry {
     pipeline_builds: AtomicU64,
     cache_builds: AtomicU64,
+    visible_ready: AtomicBool,
     uploaded_bytes: AtomicU64,
     lifetime_uploaded_bytes: AtomicU64,
     draw_calls: AtomicU64,
@@ -36,6 +37,7 @@ pub struct CopperTelemetry {
 pub struct CopperStatistics {
     pub pipeline_builds: u64,
     pub cache_builds: u64,
+    pub visible_ready: bool,
     pub uploaded_bytes: u64,
     pub lifetime_uploaded_bytes: u64,
     pub draw_calls: u64,
@@ -53,6 +55,7 @@ impl CopperTelemetry {
         CopperStatistics {
             pipeline_builds: self.pipeline_builds.load(Ordering::Relaxed),
             cache_builds: self.cache_builds.load(Ordering::Relaxed),
+            visible_ready: self.visible_ready.load(Ordering::Acquire),
             uploaded_bytes: self.uploaded_bytes.load(Ordering::Acquire),
             lifetime_uploaded_bytes: self.lifetime_uploaded_bytes.load(Ordering::Relaxed),
             draw_calls: self.draw_calls.load(Ordering::Relaxed),
@@ -147,7 +150,7 @@ impl CopperRenderer {
         self.prepare_with_budget_for_layers(context, source, allow_upload, budget, None)
     }
 
-    fn prepare_with_budget_for_layers(
+    pub(super) fn prepare_with_budget_for_layers(
         &mut self,
         context: &NativeGpuContext<'_>,
         source: &Arc<PreparedCopper>,
@@ -171,6 +174,7 @@ impl CopperRenderer {
             self.telemetry
                 .curve_cached_bytes
                 .store(0, Ordering::Relaxed);
+            self.telemetry.visible_ready.store(false, Ordering::Release);
             self.telemetry.uploaded_bytes.store(0, Ordering::Release);
             self.telemetry.visible_zones.store(0, Ordering::Relaxed);
             self.telemetry
@@ -215,6 +219,11 @@ impl CopperRenderer {
                     .fetch_add(1, Ordering::AcqRel);
             }
         }
+        // Hidden pages may never be resident, or may have been evicted.
+        self.telemetry.visible_ready.store(
+            cache.is_uploaded_for_layers(visible_layers),
+            Ordering::Release,
+        );
         if source.index_count() == 0 {
             return Ok(false);
         }
@@ -364,6 +373,7 @@ impl CopperRenderer {
         self.telemetry
             .curve_cached_bytes
             .store(0, Ordering::Relaxed);
+        self.telemetry.visible_ready.store(false, Ordering::Release);
         self.telemetry.uploaded_bytes.store(0, Ordering::Release);
         self.telemetry.visible_zones.store(0, Ordering::Relaxed);
         self.telemetry.resets.fetch_add(1, Ordering::Relaxed);

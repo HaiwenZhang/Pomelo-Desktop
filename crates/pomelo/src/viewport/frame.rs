@@ -60,7 +60,7 @@ impl BoardViewport {
             .or_else(|| self.paint_error.clone())
             .or_else(|| status.as_ref().and_then(|status| status.last_error.clone()));
         let geometry_ready = (self.tracks.instances.is_empty() || stats.visible_ready)
-            && copper_stats.uploaded_bytes == self.copper.upload_bytes() as u64
+            && (self.copper.index_count() == 0 || copper_stats.visible_ready)
             && pad_stats.uploaded_instances == self.pads.analytic.len() as u64
             && custom_pad_stats.uploaded_bytes == custom_bytes as u64
             && self.pads.custom_outlines.as_ref().is_none_or(|source| {
@@ -374,10 +374,13 @@ impl BoardViewport {
                 + custom_pad_stats.uploaded_bytes
                 + drill_stats.uploaded_instances * 128,
             total_bytes: self.tracks.instances.len() * 128
-                + self
-                    .copper
-                    .upload_bytes()
-                    .max(copper_stats.uploaded_bytes as usize)
+                + if copper_stats.visible_ready {
+                    copper_stats.uploaded_bytes as usize
+                } else {
+                    self.copper
+                        .upload_bytes()
+                        .max(copper_stats.uploaded_bytes as usize)
+                }
                 + (curve_bytes as usize).max(copper_stats.curve_required_bytes as usize)
                 + self.pads.analytic.len() * 128
                 + custom_bytes.max(custom_pad_stats.uploaded_bytes as usize)

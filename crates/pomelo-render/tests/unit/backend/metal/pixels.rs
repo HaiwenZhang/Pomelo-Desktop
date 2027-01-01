@@ -968,14 +968,29 @@ fn metal_lazy_layer_copper_residency_uploads_visible_layers_and_evicts_lru_hidde
         },
     };
 
-    let mut uploaded =
-        crate::backend::copper_pipeline::UploadedCopper::new_lazy(prepared, &context.device)
-            .unwrap();
+    let mut uploaded = crate::backend::copper_pipeline::UploadedCopper::new_lazy(
+        prepared.clone(),
+        &context.device,
+    )
+    .unwrap();
     assert_eq!(uploaded.resident_bytes(), 0);
     assert_eq!(uploaded.uploaded_bytes(), 0);
 
     // Frame 1: only Layer 0 is visible -> only Layer 0 allocates and uploads.
     let layer0: BTreeSet<LayerId> = [LayerId(0)].into_iter().collect();
+    // The viewport must finish loading without waiting for hidden layers.
+    let telemetry = std::sync::Arc::new(crate::backend::CopperTelemetry::default());
+    let mut renderer = crate::backend::CopperRenderer::new_lazy(telemetry.clone(), per_layer_bytes);
+    for (mut budget, ready) in [(0, false), (1024 * 1024, true)] {
+        renderer
+            .prepare_with_budget_for_layers(&context, &prepared, true, &mut budget, Some(&layer0))
+            .unwrap();
+        assert_eq!(telemetry.snapshot().visible_ready, ready);
+    }
+    assert_eq!(telemetry.snapshot().uploaded_bytes, per_layer_bytes as u64);
+    renderer.reset();
+    assert!(!telemetry.snapshot().visible_ready);
+
     let mut budget = 1024 * 1024;
     let (bytes1, changed1) = uploaded
         .upload_with_budget_for_layers(&context, &mut budget, Some(&layer0), 1, per_layer_bytes)
