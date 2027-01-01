@@ -26,17 +26,10 @@ pub(super) fn scan_record(
     let key = match kind {
         0x03 => scan_field(reader, version, limits, offset)?,
         0x1a => {
-            // V165/V166 use 88 bytes; V180/V181 have the V174 extra word (92 bytes).
-            if ![152, 157, 165, 166, 172, 174, 180, 181, 251, 261].contains(&version) {
-                return Err(ImportError::UnsupportedRecordLayout {
-                    record_type: kind,
-                    version,
-                    offset,
-                });
-            }
+            let extra_word = super::paired_nets_has_extra_word(version, offset)?;
             reader.skip(3)?;
             let key = reader.u32()?;
-            reader.skip(80 + if version >= 174 { 4 } else { 0 })?;
+            reader.skip(80 + if extra_word { 4 } else { 0 })?;
             key
         }
         0x1c => scan_padstack(reader, version, offset)?,

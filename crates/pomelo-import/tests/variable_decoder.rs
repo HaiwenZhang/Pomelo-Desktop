@@ -356,13 +356,18 @@ fn opaque_constraint_extent_consumes_no_allocation_budget_but_stays_inside_its_s
 }
 
 #[test]
-fn legacy_paired_net_members_preserve_unsigned_keys_and_all_metadata_words() {
-    for version in [165, 166] {
-        let (mut bytes, span) = fixture(version, 0x1a, 88);
+fn paired_net_members_preserve_unsigned_keys_and_all_metadata_words() {
+    for (version, size) in [(165, 88), (166, 88), (175, 92)] {
+        let (mut bytes, span) = fixture(version, 0x1a, size);
+        let extra = (version == 175).then_some(0x1234_5678);
+        if let Some(value) = extra {
+            put32(&mut bytes, START + 8, value);
+        }
+        let members = START + size - 80;
         bytes[START + 1] = 0xa5;
         put16(&mut bytes, START + 2, 0x1234);
         for word in 0..20 {
-            put32(&mut bytes, START + 8 + word * 4, 0x8000_0000 + word as u32);
+            put32(&mut bytes, members + word * 4, 0x8000_0000 + word as u32);
         }
         let VariableRecord::PairedNets(record) = variable(&bytes, &span) else {
             panic!("expected paired nets")
@@ -370,14 +375,14 @@ fn legacy_paired_net_members_preserve_unsigned_keys_and_all_metadata_words() {
         assert_eq!(record.r#type, 0xa5);
         assert_eq!(record.t2, 0x1234);
         assert_eq!(record.key, RecordKey(u32::MAX));
-        assert!(record.unknown.is_none());
+        assert_eq!(record.unknown, extra);
         for (i, member) in record.members.iter().enumerate() {
             let first = 0x8000_0000 + i as u32 * 10;
             assert_eq!(member.net, first);
             assert_eq!(member.next, first + 1);
             assert_eq!(member.metadata, (first + 2..first + 10).collect::<Vec<_>>());
         }
-        for length in 1..88 {
+        for length in 1..span.byte_length {
             let short_span = RecordSpan {
                 byte_length: length,
                 ..span
@@ -389,7 +394,7 @@ fn legacy_paired_net_members_preserve_unsigned_keys_and_all_metadata_words() {
         }
         bytes.extend_from_slice(&[0; 4]);
         let long_span = RecordSpan {
-            byte_length: 92,
+            byte_length: span.byte_length + 4,
             ..span
         };
         assert!(matches!(
@@ -488,7 +493,7 @@ fn every_variable_layout_obeys_version_specific_empty_boundaries() {
             }
             let result = decode(&bytes, &span, &DecodeLimits::default());
             if kind == 0x1a
-                && ![152, 157, 165, 166, 172, 174, 180, 181, 251, 261].contains(&version)
+                && ![152, 157, 165, 166, 172, 174, 175, 180, 181, 251, 261].contains(&version)
             {
                 assert!(matches!(
                     result,

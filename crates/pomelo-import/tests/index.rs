@@ -523,20 +523,23 @@ fn invalid_blob_size_constraint_end_and_unsupported_metadata_are_typed_errors() 
 }
 
 #[test]
-fn v165_and_v166_paired_nets_preserve_following_record_boundaries_and_reject_truncation() {
-    for version in [165, 166] {
+fn paired_nets_preserve_following_record_boundaries_and_reject_truncation() {
+    for (version, length) in [(165, 88), (166, 88), (175, 92)] {
         let mut bytes = board(version, 0);
-        let pair = record(0x1a, version, 7, 88);
+        let pair = record(0x1a, version, 7, length);
         bytes.extend(&pair);
         bytes.extend(record(4, version, 8, 24));
         let index = scan(&bytes).unwrap();
         assert_eq!(index.records().len(), 2);
-        assert_eq!(index.record(RecordKey(7)).unwrap().byte_length, 88);
+        assert_eq!(
+            index.record(RecordKey(7)).unwrap().byte_length as usize,
+            length
+        );
         assert_eq!(
             index.record(RecordKey(8)).unwrap().offset.0,
-            (START + 88) as u64
+            (START + length) as u64
         );
-        for prefix in 1..88 {
+        for prefix in 1..length {
             assert!(
                 scan(&bytes[..START + prefix]).is_err(),
                 "version={version}, prefix={prefix}"

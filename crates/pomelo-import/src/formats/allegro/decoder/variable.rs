@@ -42,7 +42,7 @@ pub struct PairedNetMember {
     pub next: u32,
     pub metadata: Vec<u32>,
 }
-/// 0x1a. Member words remain opaque; V180/V181 use the 92-byte V174 layout.
+/// 0x1a. Member words remain opaque; V175/V180/V181 use the 92-byte V174 layout.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PairedNets {
@@ -495,17 +495,11 @@ impl State<'_, '_, '_, '_> {
     }
 
     fn paired_nets(&mut self) -> Result<PairedNets, ImportError> {
-        if ![152, 157, 165, 166, 172, 174, 180, 181, 251, 261].contains(&self.version) {
-            return Err(ImportError::UnsupportedRecordLayout {
-                record_type: 0x1a,
-                version: self.version,
-                offset: self.offset,
-            });
-        }
+        let extra_word = super::super::paired_nets_has_extra_word(self.version, self.offset)?;
         let r#type = self.reader.u8()?;
         let t2 = self.reader.u16()?;
         let key = RecordKey(self.reader.u32()?);
-        let unknown = if self.version >= 174 {
+        let unknown = if extra_word {
             Some(self.reader.u32()?)
         } else {
             None

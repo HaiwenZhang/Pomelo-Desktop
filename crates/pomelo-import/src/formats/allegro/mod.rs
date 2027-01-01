@@ -12,6 +12,19 @@ use std::{path::Path, sync::Arc};
 
 use crate::{BoardImporter, FormatProbe, ImportContext, ImportError, ImportOptions, ImportedBoard};
 
+/// Record 0x1a has two 40-byte members. Newer layouts add a word after the key.
+fn paired_nets_has_extra_word(version: u16, offset: usize) -> Result<bool, ImportError> {
+    match version {
+        152 | 157 | 165 | 166 | 172 => Ok(false),
+        174 | 175 | 180 | 181 | 251 | 261 => Ok(true),
+        _ => Err(ImportError::UnsupportedRecordLayout {
+            record_type: 0x1a,
+            version,
+            offset,
+        }),
+    }
+}
+
 pub struct AllegroImporter;
 
 impl BoardImporter for AllegroImporter {
