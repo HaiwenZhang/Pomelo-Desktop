@@ -335,7 +335,14 @@ impl Workbench {
                     open: Box::new(cx.listener(move |this, _, window, cx| {
                         let mut options = this.import_options.clone();
                         options.text_encoding = encoding;
-                        this.open_path_with_options(open_path.clone(), options, None, window, cx);
+                        this.open_path_with_options(
+                            open_path.clone(),
+                            options,
+                            None,
+                            None,
+                            window,
+                            cx,
+                        );
                     })),
                     relocate: Box::new(cx.listener(move |this, _, window, cx| {
                         this.relocate_recent(relocate_path.clone(), encoding, window, cx)

@@ -836,3 +836,34 @@ fn view_update_batch_still_rejects_duplicate_paths() {
     let entry = view_entry(directory.path().join("a.brd"));
     assert!(store.save_updates(vec![entry.clone(), entry]).is_err());
 }
+
+#[test]
+fn update_session_retains_views_beyond_recent_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let views: Vec<_> = (0..RECENT_LIMIT + 5)
+        .map(|i| view_entry(directory.path().join(format!("board {i}.brd"))))
+        .collect();
+    let session = crate::update::Session {
+        tabs: views
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.state.source.encoding.clone()))
+            .collect(),
+        active: Some(RECENT_LIMIT + 1),
+        views,
+        font: None,
+        encoding: "auto".into(),
+    };
+    let bytes = serde_json::to_vec(&session).unwrap();
+    let restored: crate::update::Session = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(restored.tabs, session.tabs);
+    assert_eq!(restored.views.len(), RECENT_LIMIT + 5);
+    let active = &restored.views[restored.active.unwrap()];
+    assert_eq!(active.path, session.tabs[RECENT_LIMIT + 1].0);
+    assert!(
+        active
+            .state
+            .matching(&session.views[RECENT_LIMIT + 1].state.source)
+            .unwrap()
+            .is_some()
+    );
+}

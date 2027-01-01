@@ -20,13 +20,28 @@ pub fn run() -> ExitCode {
     let preferred_locale = startup_error::preferred_locale();
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let diagnostic_locale = startup::Startup::diagnostic_locale(&arguments, preferred_locale);
-    let startup = match startup::Startup::parse(arguments) {
+    let mut startup = match startup::Startup::parse(arguments.iter().cloned()) {
         Ok(startup) => startup,
         Err(error) => {
             startup_error::report(diagnostic_locale, &error);
             return ExitCode::from(2);
         }
     };
+    let resume = if arguments.is_empty() {
+        crate::update::Session::read()
+    } else {
+        None
+    };
+    if let Some(session) = &resume {
+        startup.options.text_encoding =
+            pomelo_import::TextEncoding::from_tag(&session.encoding).unwrap_or_default();
+        startup.source_font = session.font.as_ref().map(|(path, block)| {
+            crate::services::source_font::SourceFontConfig {
+                path: path.clone(),
+                text_block: *block,
+            }
+        });
+    }
     run_application(diagnostic_locale, move |cx, failed| {
         init(cx);
         i18n::initialize(cx, startup.locale);
@@ -132,6 +147,13 @@ pub fn run() -> ExitCode {
                     cx,
                 )
             });
+            cx.set_global(crate::update::Target(workbench.downgrade()));
+            if let Some(session) = resume {
+                workbench.update(cx, |this, cx| this.restore_session(session, window, cx));
+                if std::env::var_os("POMELO_UPDATE_FAILED").is_some() {
+                    crate::update::failed(cx);
+                }
+            }
             let quit_workbench = workbench.downgrade();
             cx.on_action(move |_: &Quit, cx| {
                 let _ = quit_workbench.update(cx, |this, cx| this.request_quit(cx));

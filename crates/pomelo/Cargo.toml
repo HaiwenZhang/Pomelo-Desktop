@@ -26,6 +26,9 @@ chrono.workspace = true
 futures.workspace = true
 resvg.workspace = true
 regex.workspace = true
+ureq = "3.5.2"
+semver = "1"
+sha2 = "0.10"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rfd.workspace = true

@@ -118,6 +118,93 @@ impl Workbench {
         pending
     }
 
+    pub(crate) fn restore_session(
+        &mut self,
+        session: crate::update::Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = session
+            .active
+            .and_then(|index| session.tabs.get(index))
+            .map(|tab| tab.0.clone());
+        let mut views: std::collections::HashMap<_, _> = session
+            .views
+            .into_iter()
+            .map(|entry| (entry.path, entry.state))
+            .collect();
+        for (path, encoding) in session.tabs {
+            let mut options = self.import_options.clone();
+            options.text_encoding =
+                pomelo_import::TextEncoding::from_tag(&encoding).unwrap_or_default();
+            let view = views.remove(&path);
+            self.open_path_with_options(path, options, None, view, window, cx);
+        }
+        if let Some(index) = self
+            .documents
+            .iter()
+            .position(|doc| Some(&doc.path) == active.as_ref())
+        {
+            self.activate_document(index, window, cx);
+        }
+    }
+
+    pub(crate) fn begin_update(&mut self, package: crate::update::Package, cx: &mut Context<Self>) {
+        if self.quit_task.is_some() || self.quit_flushed {
+            crate::update::failed(cx);
+            return;
+        }
+        self.pending_update = Some(package);
+        self.request_quit(cx);
+    }
+
+    fn install_update(
+        &mut self,
+        package: crate::update::Package,
+        views: Vec<crate::services::preferences::ViewEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        let session = crate::update::Session {
+            views,
+            tabs: self
+                .documents
+                .iter()
+                .map(|doc| {
+                    (
+                        doc.path.clone(),
+                        doc.import_options.text_encoding.tag().to_owned(),
+                    )
+                })
+                .collect(),
+            active: self.active,
+            encoding: self.import_options.text_encoding.tag().to_owned(),
+            font: self
+                .source_font
+                .as_ref()
+                .map(|f| (f.path.clone(), f.text_block)),
+        };
+        let install = cx
+            .background_executor()
+            .spawn(async move { crate::update::install(package, session) });
+        self.quit_task = Some(cx.spawn(async move |this, cx| {
+            let result = install.await;
+            let _ = this.update(cx, |this, cx| {
+                this.quit_task.take();
+                this.quit_snapshot = None;
+                match result {
+                    Ok(()) => {
+                        this.quit_flushed = true;
+                        cx.quit();
+                    }
+                    Err(error) => {
+                        eprintln!("Installation failed: {error:#}");
+                        crate::update::failed(cx);
+                    }
+                }
+            });
+        }));
+    }
+
     pub(crate) fn request_quit(&mut self, cx: &mut Context<Self>) {
         if self.quit_flushed || self.quit_task.is_some() {
             return;
@@ -143,6 +230,10 @@ impl Workbench {
                 *saved == encoded && *generation == self.view_save_generation
             })
         {
+            if let Some(package) = self.pending_update.take() {
+                self.install_update(package, snapshot.entries, cx);
+                return;
+            }
             self.quit_flushed = true;
             cx.quit();
             return;
@@ -164,6 +255,9 @@ impl Workbench {
     fn quit_failed(&mut self, error: Diagnostic, cx: &mut Context<Self>) {
         self.quit_task.take();
         self.quit_snapshot = None;
+        if self.pending_update.take().is_some() {
+            crate::update::failed(cx);
+        }
         report_save_error(&error, i18n::current(cx));
         self.error = Some(error);
         cx.notify();

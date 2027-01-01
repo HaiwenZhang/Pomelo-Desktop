@@ -19,7 +19,7 @@ use crate::{
 
 impl Workbench {
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_path_with_options(path, self.import_options.clone(), None, window, cx);
+        self.open_path_with_options(path, self.import_options.clone(), None, None, window, cx);
     }
 
     pub(super) fn open_path_with_options(
@@ -27,6 +27,7 @@ impl Workbench {
         path: PathBuf,
         options: ImportOptions,
         relocated_from: Option<PathBuf>,
+        reload_view: Option<pomelo_core::view_state::ViewState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -68,6 +69,7 @@ impl Workbench {
             return;
         };
         let mut session = DocumentSession::new(DocumentId(self.next_id), path.clone());
+        session.reload_view = reload_view;
         session.import_options = options;
         session.relocated_from = relocated_from;
         self.next_id = next_id;

@@ -178,7 +178,14 @@ impl Workbench {
                     let _ = this.update_in(cx, |this, window, cx| {
                         let mut options = this.import_options.clone();
                         options.text_encoding = encoding;
-                        this.open_path_with_options(path, options, Some(original_path), window, cx);
+                        this.open_path_with_options(
+                            path,
+                            options,
+                            Some(original_path),
+                            None,
+                            window,
+                            cx,
+                        );
                     });
                 }
             }

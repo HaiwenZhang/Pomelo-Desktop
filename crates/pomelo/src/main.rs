@@ -13,6 +13,7 @@ mod settings;
 mod shortcuts;
 mod theme;
 mod tooltips;
+mod update;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod viewport;
 mod welcome;

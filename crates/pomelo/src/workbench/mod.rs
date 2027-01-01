@@ -58,6 +58,7 @@ pub struct Workbench {
     view_save_generation: u64,
     quit_task: Option<Task<()>>,
     quit_snapshot: Option<(Vec<u8>, u64)>,
+    pending_update: Option<crate::update::Package>,
     quit_flushed: bool,
     panel_layout: Entity<panel_layout::PanelLayout>,
     search_locale: Locale,
@@ -150,6 +151,7 @@ impl Workbench {
             view_save_generation: 0,
             quit_task: None,
             quit_snapshot: None,
+            pending_update: None,
             quit_flushed: false,
             panel_layout,
         }

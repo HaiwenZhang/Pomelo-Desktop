@@ -127,12 +127,17 @@ pub fn open(window: &mut Window, cx: &mut App) {
                             .child(text(locale, Key::SettingsImmediate)),
                     )
                     .child(
-                        div().flex().justify_end().child(
-                            Button::new("settings-close")
-                                .outline()
-                                .label(text(locale, Key::SettingsClose))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        ),
+                        div()
+                            .flex()
+                            .gap_3()
+                            .justify_end()
+                            .child(crate::update::button(cx))
+                            .child(
+                                Button::new("settings-close")
+                                    .outline()
+                                    .label(text(locale, Key::SettingsClose))
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            ),
                     ),
             )
     });
@@ -155,6 +160,7 @@ pub fn open_about(window: &mut Window, cx: &mut App) {
                     .gap_3()
                     .child(text(locale, Key::ProductViewer))
                     .child(env!("CARGO_PKG_VERSION"))
+                    .child(crate::update::button(cx))
                     .child(text(locale, Key::LocalReadOnly)),
             )
             .footer(
